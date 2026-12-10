@@ -97,7 +97,10 @@ def build_interleaved_text(segs: list[dict]) -> str:
     for i, s in enumerate(segs):
         ts = fmt_mmss(s["start"])
         audio = s["text"].strip()
-        vis = (s.get("visual") or "").strip()
+        # the fused prompt is the only place a small text model sees the slide
+        # at all: skeleton rows and decode loops here become "knowledge" in the
+        # summary, so they are filtered at the source, not in the rendered view
+        vis = strip_degenerate_visual(s.get("visual") or "")
         # merge_visual.py semantic-check notes surface as ⚠️ so the model knows
         # this visual attribution is swapped-from-timestamp or uncertain
         warn = f"  | ⚠️{s['note'].strip()}" if s.get("note") else ""
@@ -130,21 +133,187 @@ def _dedup_visual_blocks(blocks: list[dict]) -> list[dict]:
     out = []
     last_fp = ""
     for b in blocks:
-        fp = norm(b.get("text", ""))
+        # shape-filter first: a skeleton-only frame has a fingerprint that
+        # differs from its neighbour, so dedup alone would happily keep it
+        text = strip_degenerate_visual(b.get("text", ""))
+        if not text:
+            continue
+        fp = norm(text)
         if fp and fp != last_fp:
-            out.append(b)
+            out.append({**b, "text": text})
             last_fp = fp
     return out
 
 
+# --- degenerate-OCR guard ----------------------------------------------------
+#
+# A small VLM asked to "transcribe every visible character" will still hand
+# back a document when the frame has almost nothing legible on it: it emits the
+# table skeleton it was shown as a format example, repeats the one glyph it
+# latched onto until the token budget ends, or invents a formula that *looks*
+# like it belongs to the subject ("P² = 81 / (262500 / 99)" on the course title
+# slide of 组合数学). Measured on that course library — 96 episodes, 12.1 h —
+# the prompt's own
+# `| 列 | 列 |` skeleton showed up in 96/96 videos and 5.7% of all OCR lines
+# were pure header/separator rows — i.e. this was not an occasional glitch but
+# the *default* output shape for a blank slide, and it flowed into
+# 画面要点 → cards through every downstream stage that trusts the OCR.
+#
+# These are shape tests, never fact checks: each rule can only delete a line
+# that carries no readable content (a placeholder cell, a separator row, or the
+# 3rd+ copy of a line repeated to the token budget). Real formulas are passed
+# through verbatim or dropped with their frame — they are never "corrected",
+# because a wrong repair on real mathematics is worse than an honest gap.
+_PLACEHOLDER_CELLS = {"列", "列1", "列2", "行", "行1", "行2",
+                      "col", "column", "header", "表头"}
+_DASH_CELLS = {"...", "…", "···", "--", "—", "-", "–"}
+
+# The OCR prompt is allowed exactly one empty answer. A compliant model still
+# emits it as an *extra line* beside real content ("…G(x)=…\n无文字"), so it is
+# filtered line by line rather than only as a whole-frame value. Left in, it
+# becomes a knowledge bullet about nothing.
+OCR_NO_TEXT = {"无文字", "无文字。", "（无文字）", "(无文字)", "无文本", "none", "n/a"}
+
+# A bare number with 6+ decimal places. Deliberately NOT integers: 7+ digit
+# integers are real content here (h(64)=18446744073709551615 is 2^64-1, and
+# 21493760=21296876+196883+1 is the Monster moonshine relation), so a blanket
+# "long number = noise" rule would delete real mathematics. A *cluster* of
+# 9-decimal values, on the other hand, only appears when the model is decoding a
+# frame that has no text at all.
+_BARE_LONG_DECIMAL = re.compile(r"^\s*[-•·]?\s*\d+\.\d{6,}\s*$")
+
+# Used by the grounding check: a long decimal or zero-run that the narration
+# never contains. `_LONG_INT` is what we look for in the transcript, not what we
+# delete — see _ungrounded_numeric_noise.
+_LONG_DECIMAL = re.compile(r"\d+\.\d{6,}")
+_ZERO_RUN = re.compile(r"0{6,}")
+_LONG_INT = re.compile(r"\d{6,}")
+
+
+def _is_no_text(line: str) -> bool:
+    return line.strip().casefold() in OCR_NO_TEXT
+
+
+# The empty-answer sentinel also arrives *inline*, glued to real content:
+# "绕对称轴翻转。 1 2 3 P4 = (1 2 3 2) 无文字 J 2 3 无文字". None of those characters
+# are slide content (the word only exists because we told the model to say it),
+# so it is removed wherever it appears, brackets included.
+_NO_TEXT_INLINE = re.compile(r"[（(]?\s*无文字\s*[)）]?")
+
+
+def _is_table_skeleton(line: str) -> bool:
+    """True for a Markdown row that carries structure but no content:
+    `| --- | --- |`, or a header whose every cell is a placeholder word."""
+    s = line.strip()
+    if not s.startswith("|"):
+        return False
+    cells = [c.strip() for c in s.strip("|").split("|")]
+    real = [c for c in cells if c]
+    if not real:
+        return True
+    if all(re.fullmatch(r":?-{3,}:?", c) for c in real):
+        return True
+    # The prompt's skeleton is gone, but a model still writes a generic header
+    # for an empty table: `| 行 | 列 |`, `| 无文字 | 无文字 |`, `| ... | ... |`.
+    # Measured on the rebuilt library: 12 + 34 + 35 such rows across 16 episodes.
+    if all(_is_no_text(c) for c in real):
+        return True
+    if all(c in _DASH_CELLS for c in real):
+        return True
+    # Two or more ellipsis/dash cells mean an empty table even when one cell
+    # holds a variable: `| n | ... | ... |` shipped in 7.2.3 and survived the
+    # "all cells are placeholders" test. Real two-cell tables (`| 6 | 5 |`) have
+    # no ellipsis at all, so they are unaffected.
+    if sum(1 for c in real if c in _DASH_CELLS) >= 2:
+        return True
+    return all(c.lower() in _PLACEHOLDER_CELLS for c in real)
+
+
+def strip_degenerate_visual(text: str) -> str:
+    """Drop OCR output that carries no readable content; '' means "no text".
+
+    Callers treat '' as "this frame has nothing worth reading", which is the
+    honest answer for a blank slide and keeps the junk out of the fused notes,
+    the 画面要点 list and the Anki cards downstream.
+
+    Two rules, both purely structural:
+      * a Markdown row whose cells are all placeholders/separators carries
+        layout but no information, so it is removed;
+      * a run of 3+ identical consecutive lines is a decode loop (observed:
+        "000000" repeated), so the run collapses to one survivor.
+
+    Everything else is returned verbatim, including a formula that may be wrong:
+    this function is not a fact checker, and silently "repairing" real
+    mathematics would be worse than keeping the frame's original text.
+    """
+    lines = [l.rstrip() for l in (text or "").splitlines()]
+    lines = [_NO_TEXT_INLINE.sub(" ", l).strip() for l in lines]
+    lines = [l for l in lines
+             if l.strip() and not _is_table_skeleton(l) and not _is_no_text(l)]
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        j = i
+        while j < len(lines) and lines[j] == lines[i]:
+            j += 1
+        if j - i >= 3:
+            out.append(lines[i])          # one survivor of the loop
+        else:
+            out.extend(lines[i:j])
+        i = j
+    if not out:
+        return ""
+    # a table that lost every cell it had is still a skeleton
+    if all(set(l.strip()) <= set("|-: ") for l in out):
+        return ""
+    # A cluster of bare long decimals means the whole block came from a decode
+    # loop over a frame with no real text, so the block goes — not just those
+    # lines. Measured on the rebuilt library: 10 of the first 37 episodes had two
+    # or more such lines reach 画面要点 ("675.136580833", "4479.493972783"), and
+    # the invented formula sitting next to them came from the same loop.
+    if sum(1 for l in out if _BARE_LONG_DECIMAL.match(l)) >= 2:
+        return ""
+    return "\n".join(out)
+
+
+def _ungrounded_numeric_noise(line: str, heard: set[str]) -> bool:
+    """True for a line carrying a long decimal / zero-run nobody ever said.
+
+    On a frame with no legible text the model emits decimal noise
+    ("675.738650933", "00000000"). The lecture's own numbers are spoken, so a
+    long decimal that appears nowhere in the transcript is an artefact.
+
+    Deliberately narrow, because a wrong deletion costs real content: the rule
+    fires only on >=6 fractional digits or >=6 zeros, and never on plain
+    integers. Measured on 37 rebuilt episodes it drops 169 lines, all of them
+    that shape, while h(64)=18446744073709551615, the j(τ) expansion and
+    21493760=21296876+196883+1 survive.
+    """
+    if not (_LONG_DECIMAL.search(line) or _ZERO_RUN.search(line)):
+        return False
+    return not (set(_LONG_INT.findall(line)) & heard)
+
+
 def build_visual_timeline(blocks: list[dict], host: str, model: str | None,
-                          lang: str = "zh") -> str:
+                          lang: str = "zh", transcript: str = "") -> str:
     """Produce a concise timestamped list of on-screen key content from the merged
     visual blocks. Asks the LLM to condense each DISTINCT slide's OCR into one line;
     if no model is reachable, emits the raw blocks (truncated per block)."""
     if not blocks:
         return ""
     blocks = _dedup_visual_blocks(blocks)
+    # Decimal noise is the signature of a decode loop on a blank frame; drop the
+    # offending lines (not the whole block) so the real text beside them stays.
+    heard = set(_LONG_INT.findall(transcript or ""))
+    grounded = []
+    for b in blocks:
+        kept = "\n".join(l for l in b["text"].splitlines()
+                         if not _ungrounded_numeric_noise(l, heard))
+        if kept.strip():
+            grounded.append({**b, "text": kept})
+    blocks = grounded
+    if not blocks:
+        return ""
     label = "画面内容" if lang == "zh" else "on-screen content"
     task = ("任务：下面是视频画面不同时刻的逐字转写（含表格/公式/数字）。请把每一帧"
             "浓缩成一行，格式 `- [mm:ss] <该画面最核心的内容，≤30字，必须保留关键数字与五行/数字组合>`。"
@@ -412,7 +581,23 @@ def _chunk_lines(raw_text: str, max_chars: int) -> list[str]:
 
 _ECHO_RE = re.compile(
     r"时间戳必须|原样保留|不要新编|只输出|不要解释|不要复述|不要编造|输出格式"
-    r"|任务[：:]|^Task:|^\W*\[mm:ss\]\W*$")
+    r"|任务[：:]|^Task:|^\W*\[mm:ss\]\W*$"
+    # Worked-example leak. The `bullets` prompt used to ship a fully-formed
+    # demo bullet — "- **可靠性** 画面：完整/中立/准确三要素｜讲解：合理估计不等于
+    # 不准确 [01:07]" — as a style hint. 49/96 documents in the 组合数学 library
+    # carried the sentence verbatim and 62/96 carried the "**可靠性**" bullet in
+    # some paraphrase, because the model copies the *example*, not the format.
+    # The example is gone from the prompt; the fingerprint stays so a cached
+    # response, a resumed run, or a model that still has it memorised cannot
+    # ship it.
+    r"|合理估计不等于不准确|完整/中立/准确"
+    # The field-describing example that replaced it: if a model copies it, the
+    # bullet says "画面上的一个事实" — the placeholder, not the video.
+    r"|示例词|画面上的一个事实|讲师补充的一句话"
+    # The `qa` prompt's old worked example, which shipped as real Q&A cards in
+    # 7 documents ("Q: 这段话的核心观点是什么? A: 协作是成就伟业的关键。"), plus the
+    # filler questions the model invents when it has nothing to ask.
+    r"|这段话的核心观点|协作是成就伟业|^Q[:：]\s*答案(是什么|在哪里)")
 
 
 def _strip_echo(lines: list[str]) -> list[str]:
@@ -474,6 +659,51 @@ class _LLMCache:
 def _strip_fence(resp: str) -> str:
     cleaned = re.sub(r"^```[a-zA-Z]*\s*\n?", "", resp.strip())
     return re.sub(r"\n?```\s*$", "", cleaned).strip()
+
+
+def _dedupe_bullets(lines: list[str]) -> list[str]:
+    """Collapse bullets that restate the same point at another timestamp.
+
+    When a small model loses its format anchor it collapses onto one sentence
+    and re-emits it with a different `[mm:ss]` each time — 12 copies of
+    "组合数学是…研究生基础理论课" in one document. The plain text dedupe in
+    `_merge_list_items` cannot see it, because the timestamps differ, so the
+    repeat survives all the way into the rendered document.
+    """
+    seen: set[str] = set()
+    out: list[str] = []
+    for line in lines:
+        body = re.sub(r"\[\d{1,2}:\d{2}(?::\d{2})?\]", "", line)
+        key = re.sub(r"\s+", "", body)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(line)
+    return out
+
+
+# Q&A is generated per chunk, not in one shot over the whole transcript.
+#
+# A 1B model asked for "6 to 10 pairs" over a 10k-char transcript returns **2**
+# (measured on 3.1.1 and 6.1.1); asked per ~3k-char chunk with "涵盖这段的每个
+# 知识点，2-4 组" it returns 9 and 10. Chunking here is not about the context
+# window — it is what makes the model enumerate instead of summarise, which is
+# the same reason the bullets field needed a worked example to stop collapsing.
+QA_CHUNK = 3000
+
+
+def build_qa(ask, host: str, instruction: str, sublabel: str, sub: str,
+             cap: int) -> str:
+    """Chunked Q&A; returns "Q:/A:" blocks, deduped and capped by pairs."""
+    chunks = _chunk_lines(sub, QA_CHUNK) if len(sub) > QA_CHUNK else [sub]
+    collected: list[str] = []
+    for ch in chunks:
+        resp = ask(host, instruction + f"\n\n{sublabel}:\n" + ch)
+        if resp and len(resp.strip()) > 3:
+            collected.extend(_strip_echo(
+                [ln for ln in _strip_fence(resp).splitlines() if ln.strip()]))
+    pairs = _dedupe_qa_pairs(_parse_qa_pairs(collected))
+    return "\n".join(f"Q: {q}\nA: {a}" for q, a in pairs[:cap])
 
 
 def _merge_list_items(items: list[str], max_n: int) -> str:
@@ -584,6 +814,52 @@ def _even_spread_ts(items: list[str], budget: int) -> str:
     return "\n".join(ts_items[round(j * step)][1] for j in range(budget))
 
 
+BULLETS_PROMPT_ZH = (
+    "任务：下面这段视频材料中，🎙️ 开头的是讲师原声字幕，🖼️ 开头的是同时刻"
+    "幻灯片画面内容（文字/表格/公式）。请把两侧信息融合，输出最多10条要点速览，"
+    "每条同时体现画面上的知识与讲解中的补充。\n"
+    "要求：\n"
+    "- 每行格式 `- **<主题词>** 画面：<幻灯片要点>｜讲解：<讲师的关键补充/案例/提醒> [mm:ss]`\n"
+    "- 画面与讲解各不超过25字，取实质内容；材料中没有 🖼️ 行时省略画面部分，"
+    "格式改为 `- **<主题词>** <讲解要点> [mm:ss]`\n"
+    "- 时间戳取该要点出现的时刻，原样保留\n"
+    "- 只输出列表，不要前缀\n"
+    "- 主题词是这条要点的名字（2-6 字），一条一个，不要复用\n"
+    # The example must teach the FIELDS, not supply content — this prompt has
+    # shipped two different defects, both measured on one 6-minute episode with
+    # the same model and material:
+    #   - a fully-formed content example ("**可靠性** 画面：完整/中立/准确
+    #     三要素…[01:07]") was copied verbatim into 49/96 documents;
+    #   - deleting the example altogether made the model collapse onto one
+    #     sentence repeated 12× with a different [mm:ss] each time (1 distinct
+    #     topic, 4 distinct sentences), which the text dedupe could not see.
+    # An example that describes what each field holds has neither problem:
+    # 12 bullets, 3 distinct topics, 12 distinct sentences.
+    "- 示例只示意每个字段该写什么，不是本视频内容："
+    "`- **示例词** 画面：画面上的一个事实｜讲解：讲师补充的一句话 [00:00]`"
+)
+
+
+# The `qa` instruction is a module constant so that "no worked example" is a
+# testable property rather than a comment. The previous version ended with
+# "示例：Q: 这段话的核心观点是什么? A: 协作是成就伟业的关键。" and that pair was
+# copied into 7 documents as if the lecturer had said it — the same defect the
+# bullets field had. Volume is handled by chunking (build_qa), not by an example.
+QA_PROMPT_ZH = (
+    "任务：基于下面这段视频字幕，设计中文问答，用于学习测试。\n"
+    "严格要求（必须遵守）：\n"
+    "- 每组两行：第一行 `Q: 问题`，第二行 `A: 答案`\n"
+    "- 问题和答案都必须能从字幕中找到依据，禁止编造字幕里没有的内容\n"
+    "- 问题用疑问句(如\"如何...?\"\"...是什么?\"\"在哪里...?\")\n"
+    "- 答案用自然语言回答，不要照抄字幕原句，但内容必须忠于字幕\n"
+    "- 只输出问答，不要前缀、不要编号、不要解释\n"
+    "- 这段材料讲到的每个知识点/事件都要覆盖到，写出 2-4 组；"
+    "写不出依据的题一律不出\n"
+    "- 问题必须指向具体的对象、时间、步骤或结论，"
+    "不要问\"这段话的核心观点是什么\"这类空问题"
+)
+
+
 def build_analysis(host: str, model: str | None, raw_text: str, source: str,
                    lang: str = "zh", char_limit: int = 0,
                    cache: _LLMCache | None = None) -> dict:
@@ -653,28 +929,8 @@ def build_analysis(host: str, model: str | None, raw_text: str, source: str,
              "- 要点是提炼后的结论，禁止照抄字幕原句\n"
              "- 只输出列表\n"
              "- 示例：`- 明确目标能提升专注力与成效`"),
-            ("bullets",
-             "任务：下面这段视频材料中，🎙️ 开头的是讲师原声字幕，🖼️ 开头的是同时刻"
-             "幻灯片画面内容（文字/表格/公式）。请把两侧信息融合，输出最多10条要点速览，"
-             "每条同时体现画面上的知识与讲解中的补充。\n"
-             "要求：\n"
-             "- 每行格式 `- **<主题词>** 画面：<幻灯片要点>｜讲解：<讲师的关键补充/案例/提醒> [mm:ss]`\n"
-             "- 画面与讲解各不超过25字，取实质内容；材料中没有 🖼️ 行时省略画面部分，"
-             "格式改为 `- **<主题词>** <讲解要点> [mm:ss]`\n"
-             "- 时间戳取该要点出现的时刻，原样保留\n"
-             "- 只输出列表，不要前缀\n"
-             "- 示例：`- **可靠性** 画面：完整/中立/准确三要素｜讲解：合理估计不等于不准确 [01:07]`"),
-            ("qa",
-             "任务：基于下面这段视频字幕，设计6到10组中文问答，用于学习测试。\n"
-             "严格要求（必须遵守）：\n"
-             "- 每组两行：第一行 `Q: 问题`，第二行 `A: 答案`\n"
-             "- 问题和答案都必须能从字幕中找到依据，禁止编造字幕里没有的内容\n"
-             "- 问题用疑问句(如\"如何...?\"\"...是什么?\"\"在哪里...?\")\n"
-             "- 答案用自然语言回答，不要照抄字幕原句，但内容必须忠于字幕\n"
-             "- 只输出问答，不要前缀、不要编号、不要解释\n"
-             "- 示例（通用示例，非字幕内容）：\n"
-             "  Q: 这段话的核心观点是什么?\n"
-             "  A: 协作是成就伟业的关键。"),
+            ("bullets", BULLETS_PROMPT_ZH),
+            ("qa", QA_PROMPT_ZH),
             ("glossary",
              "任务：从下面这段视频字幕中，提取最重要的术语/专有名词。\n"
              "要求：\n"
@@ -762,20 +1018,20 @@ def build_analysis(host: str, model: str | None, raw_text: str, source: str,
     CAPS = _caps_for(sub)
     for key, instruction in tasks:
         try:
-            if long_mode and key in LIST_FIELDS:
+            if key == "qa":
+                # Always chunked, whatever the length: one shot over a 10k-char
+                # transcript yields 2 pairs, per-chunk yields 9-10 (measured).
+                body = build_qa(ask, host, instruction, sublabel, sub, CAPS["qa"])
+                fields[key] = body or _heuristic_fallback(raw_text, {key: ""})[key]
+            elif long_mode and key in LIST_FIELDS:
                 collected = []
                 for ch in chunks:
                     resp = ask(host, instruction + f"\n\n{sublabel}:\n" + ch)
                     if resp and len(resp.strip()) > 3:
                         collected.extend(_strip_echo(
                             [l for l in _strip_fence(resp).splitlines() if l.strip()]))
-                if key == "qa":
-                    pairs = _dedupe_qa_pairs(_parse_qa_pairs(collected))
-                    items = [f"Q: {q}\nA: {a}" for q, a in pairs]
-                    budget = CAPS[key] * 2  # 2 lines per pair
-                else:
-                    items = _merge_list_items(collected, 100_000).splitlines()
-                    budget = CAPS[key]
+                items = _merge_list_items(collected, 100_000).splitlines()
+                budget = CAPS[key]
                 # global re-rank (summary is computed first, so it is ready):
                 # restores cross-chunk order and merges chunk-boundary dupes
                 reranked = _rerank_list(host, model, key, items,
@@ -794,9 +1050,6 @@ def build_analysis(host: str, model: str | None, raw_text: str, source: str,
                             reranked = spread
                 if reranked:
                     fields[key] = reranked
-                elif key == "qa":
-                    fields[key] = "\n".join(f"Q: {q}\nA: {a}"
-                                            for q, a in pairs[:CAPS[key]])
                 else:
                     merged = _merge_list_items(items, CAPS[key])
                     fields[key] = merged if merged else _heuristic_fallback(raw_text, {key: ""})[key]
@@ -850,6 +1103,14 @@ def build_analysis(host: str, model: str | None, raw_text: str, source: str,
     for key in LIST_FIELDS:
         if fields.get(key):
             fields[key] = "\n".join(_strip_echo(fields[key].splitlines()))
+    if fields.get("bullets"):
+        lines = fields["bullets"].splitlines()
+        kept = _dedupe_bullets(lines)
+        if len(kept) < len(lines):
+            print(f"[v2k] bullets: dropped {len(lines) - len(kept)} line(s) that "
+                  f"restated another bullet at a different timestamp",
+                  file=sys.stderr)
+        fields["bullets"] = "\n".join(kept)
     return fields
 
 
@@ -1203,7 +1464,9 @@ def main() -> int:
               f"; interleaved raw_text {len(raw_text)} chars, "
               f"cap {char_limit}; summarizing with {args.model}...", file=sys.stderr)
         visual_timeline = build_visual_timeline(
-            merged_data.get("visual_blocks", []), args.host, args.model, lang=args.lang)
+            merged_data.get("visual_blocks", []), args.host, args.model,
+            lang=args.lang,
+            transcript="\n".join(s.get("text", "") for s in mseg))
         # source name reflects fusion
         segs = mseg
         source = f"{args.merged.name} ({merged_data.get('asr_count','?')} ASR + {merged_data.get('visual_count','?')} visual)"

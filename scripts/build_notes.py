@@ -50,15 +50,60 @@ from hardware_profile import default_text_model  # noqa: E402
 from net import cloud_auth_header, pop_dead_proxy  # noqa: E402
 
 DESC_PROMPT = (
-    "请用中文描述这一帧中**可用于学习的教学信息**（不超过40字），按优先级：\n"
-    "1) 乐谱/板书/公式/图表上的具体内容（如音名、和弦、拍号、标注）；\n"
-    "2) 屏幕文字、字幕、界面上的教学提示；\n"
-    "3) 演示的器材或操作步骤。\n"
-    "**不要描述人物动作或外观**（如“女士弹琴”“手势讲解”“老师微笑”）——"
-    "这些对复习没有帮助。画面里没有可读教学信息时，"
-    "就写画面主题（如“钢琴演奏画面，无字幕”）。"
-    "只输出描述本身，不要推理过程，不要英文。"
+    "用一句中文写出这一帧屏幕画面对复习最有用的信息（不超过40字）。\n"
+    "只写画面里真实存在的内容，取最核心的一条：这一页在讲什么、写了哪个式子或数据、"
+    "或演示到哪一步。\n"
+    "不要描述人物动作、表情或外貌；画面没有可读信息时，只写画面主体"
+    "（如“讲师站在讲台前，屏幕上无文字”）。\n"
+    "不要复述或罗列本说明里的要求，不要推理过程，不要英文。"
 )
+
+
+_DESC_PUNCT = re.compile(r"[\s*#>`\"'“”‘’（）()\[\]【】《》]")
+
+
+def _char_runs(text: str, n: int) -> set[str]:
+    """All length-n character runs of `text`, punctuation/space removed."""
+    t = _DESC_PUNCT.sub("", text or "")
+    return {t[i:i + n] for i in range(max(0, len(t) - n + 1))}
+
+
+def echoes_prompt(text: str, prompt: str, n: int = 8) -> bool:
+    """True when `text` copies an n-character run straight out of `prompt`.
+
+    A 1B VLM handed a prioritised menu ("by priority: 1) ... 2) ... 3) ...")
+    tends to answer with the menu itself. Measured on the 组合数学 library: the
+    prompt's own menu text was the 画面 line in 68/96 notes, and the piano-course
+    noun "乐谱" appeared in **all 96** notes of a mathematics course — this
+    prompt was written for a piano course and never generalised.
+
+    Comparing against the *live* prompt text, rather than a blacklist of words
+    that leaked last time, is what keeps the guard correct after the prompt is
+    reworded for the next domain — and it is cheap: one set intersection.
+    """
+    if not text or not prompt:
+        return False
+    return bool(_char_runs(text, n) & _char_runs(prompt, n))
+
+
+def clean_desc(text: str) -> str:
+    """Normalise one VLM frame description; '' when there is nothing usable.
+
+    Drops a leading label the model echoes back ("画面：", "描述："), collapses
+    whitespace, and discards a description that is really the prompt read back.
+    An empty description is the honest outcome for a frame whose only output was
+    instruction text: the note still renders its title (or 画面节点), just
+    without an invented 画面 line.
+    """
+    desc = re.sub(r"^\s*(?:画面|描述|图片|caption|description)\s*[:：]\s*", "",
+                  (text or "").strip(), flags=re.IGNORECASE)
+    desc = " ".join(desc.split())
+    if desc and echoes_prompt(desc, DESC_PROMPT):
+        print("[notes] frame description echoed DESC_PROMPT — dropped "
+              "instead of shipping instruction text as slide content",
+              file=sys.stderr)
+        return ""
+    return desc
 
 
 def http_generate(host: str, payload: dict, timeout: int = 420,
@@ -105,17 +150,21 @@ def supports_vision(host: str, model: str) -> bool:
 
 
 def describe_frame(host: str, model: str, jpg: Path) -> str:
-    """One-line VLM description of a key frame (used for the 画面 line)."""
+    """One-line VLM description of a key frame (used for the 画面 line).
+
+    Always returns a `clean_desc()` result — '' means "this frame has no
+    describable study content", which the renderer handles by omitting the
+    画面 line rather than printing whatever the model emitted."""
     if _CLOUD["api_base"]:
-        return describe_frame_cloud(model, jpg)
+        return clean_desc(describe_frame_cloud(model, jpg))
     b64 = base64.b64encode(jpg.read_bytes()).decode()
     r = http_generate(host, {"model": model, "prompt": DESC_PROMPT, "images": [b64],
                              "stream": False, "think": False,
                              "options": {"temperature": 0.2, "num_predict": 160}})
     text = r.get("response", "").strip()
     if "</think>" in text:  # some models leak the reasoning chain
-        text = text.rsplit("</think>", 1)[1].strip()
-    return text.replace("\n", " ")
+        text = text.rsplit(" response", 1)[1].strip()
+    return clean_desc(text.replace("\n", " "))
 
 
 # --- cloud VLM (OpenAI-compatible, same endpoint as the text LLM) ------------
@@ -261,15 +310,25 @@ def supports_vision_cloud(model: str) -> bool:
         return False
 
 
+_LINE_LABEL_RE = re.compile(
+    r"^\s*(?:"
+    # "第一行：" / "Line 1:" — the two-line contract from section_note
+    r"第[一二三四]行|line\s*\d+"
+    # "小标题：母函数定义" — the model naming the field instead of filling it.
+    # Not covered before, so 790 node headings in the 组合数学 library shipped
+    # as "## [01:29] 小标题：母函数定义与概念".
+    r"|小标题|大标题|标题|主题|section\s+title|title|heading"
+    r")\s*[:：]\s*", re.IGNORECASE)
+
+
 def _strip_line_label(line: str) -> str:
-    """Drop a leading '第一行：' / 'Line 1:' label the model echoed back.
+    """Drop a leading field label the model echoed back.
 
     The prompt asks for two lines AND says "no extra prefixes"; a small model
     cannot hold both and copies the labels verbatim, which otherwise ships as
-    "## [00:04] 第一行：视谱能力训练".
+    "## [00:04] 第一行：视谱能力训练" or "## [01:29] 小标题：母函数定义与概念".
     """
-    return re.sub(r"^\s*(?:第[一二]行|line\s*\d+)\s*[:：]\s*", "", line,
-                  flags=re.IGNORECASE).strip()
+    return _LINE_LABEL_RE.sub("", line).strip()
 
 
 def section_note(host: str, model: str, narration: str, lang: str) -> tuple[str, str]:

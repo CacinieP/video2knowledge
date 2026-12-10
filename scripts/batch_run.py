@@ -55,6 +55,11 @@ DEFAULT_HOTWORDS = (
 _print_lock = threading.Lock()
 _csv_lock = threading.Lock()
 
+# summary.csv columns. The file is a per-video status table, not a log: one row
+# per video, rewritten in place (see Batch.record).
+SUMMARY_COLS = ["video", "dur_min", "status", "asr_s", "vlm_s",
+                "build_s", "notes_s", "run_dir"]
+
 
 def log(tag: str, msg: str) -> None:
     line = f"[{time.strftime('%H:%M:%S')}] [{tag}] {msg}"
@@ -168,6 +173,39 @@ def load_hotwords(spec: str) -> str:
     return spec
 
 
+def asr_backend_args(backend: str, asr_model: str) -> list[str]:
+    """CLI args that select the ASR engine for asr_caption.py.
+
+    whisper → faster-whisper with the requested size; funasr → its own script
+    (no whisper flags); qwen → the Bailian / Qwen ASR flash backend, whose
+    API key comes from the environment (asr_caption.py reads it by name).
+    """
+    if backend == "qwen":
+        return ["--backend", "qwen-asr", "--api-key-env", "DASHSCOPE_API_KEY"]
+    if backend == "funasr":
+        return []
+    return ["--model", asr_model]
+
+
+def _migrate_row(row: list) -> list:
+    """Place an older summary row into the current columns.
+
+    Rows written before `asr_s` was populated had 7 fields for an 8-column
+    header, so everything after `status` sat one column to the left (the path
+    landed under `notes_s`). Padding at the end keeps that shift and leaves
+    `run_dir` empty — the very symptom being fixed — so the missing value is
+    inserted at its real position: the ASR timing we never recorded was column 4.
+    """
+    if len(row) == len(SUMMARY_COLS) - 1:
+        return row[:3] + [""] + row[3:]
+    row = (row + [""] * len(SUMMARY_COLS))[:len(SUMMARY_COLS)]
+    # Already 8 fields, but written by the pad-at-the-end version: the path sits
+    # under notes_s and run_dir is empty. Detected by shape, not by version.
+    if not row[7] and "/" in row[6]:
+        return [row[0], row[1], row[2], ""] + row[3:7]
+    return row
+
+
 class Batch:
     def __init__(self, args):
         self.args = args
@@ -176,6 +214,15 @@ class Batch:
         # pins an old tokenizers and pulls its own torch, so it lives in its own
         # venv while every other step stays on the main one.
         self.asr_py = (args.asr_python or self.py)
+        if args.asr_backend == "qwen":
+            import bailian_key
+            ok, detail = bailian_key.ensure_env("DASHSCOPE_API_KEY")
+            if not ok:
+                raise SystemExit(
+                    f"--asr-backend qwen needs a Bailian credential ({detail}); "
+                    f"run `bl auth login` or export DASHSCOPE_API_KEY")
+            log("A", f"ASR backend qwen-asr (Bailian Qwen ASR flash, "
+                     f"credential profile: {detail})")
         if args.asr_backend == "funasr":
             if not args.asr_python:
                 log("A", "WARN: --asr-backend funasr without --asr-python; using the "
@@ -185,23 +232,63 @@ class Batch:
         self.out_root: Path = args.out_root
         self.out_root.mkdir(parents=True, exist_ok=True)
         self.summary = self.out_root / "summary.csv"
+        # Existing rows are loaded so a resumed batch keeps one row per video
+        # instead of appending a second, contradictory one.
+        self._rows: dict[str, list] = {}
+        self._load_rows()
         if not self.summary.exists():
-            with self.summary.open("w", encoding="utf-8", newline="") as f:
-                csv.writer(f).writerow(
-                    ["video", "dur_min", "status", "asr_s", "vlm_s",
-                     "build_s", "notes_s", "run_dir"])
+            self._write_summary()
         self.logf = open(self.out_root / "batch.log", "a", encoding="utf-8")
         self.log_lock = threading.Lock()
         self.course_vocab = self.out_root / "course_hotwords.txt"
         self.done_count = 0
         self.failed_count = 0
+        self._asr_secs: dict[str, float] = {}   # run_dir -> ASR wall time
         self.total = 0
         self.t0 = time.time()
 
+    def _load_rows(self) -> None:
+        """Read an existing summary.csv into `_rows` (video -> row)."""
+        self._rows = {}
+        if not self.summary.exists():
+            return
+        try:
+            with self.summary.open(encoding="utf-8", newline="") as f:
+                for r in csv.reader(f):
+                    if r and r[0] and r[0] != SUMMARY_COLS[0]:
+                        self._rows[r[0]] = _migrate_row(r)
+        except (OSError, csv.Error):
+            self._rows = {}
+
+    def _write_summary(self) -> None:
+        """Rewrite summary.csv atomically, preserving row order of first sighting."""
+        tmp = self.summary.with_name(self.summary.name + ".tmp")
+        with tmp.open("w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(SUMMARY_COLS)
+            for r in self._rows.values():
+                w.writerow(r)
+        tmp.replace(self.summary)
+
     def record(self, row: list) -> None:
+        """Upsert one video's status row.
+
+        This used to append blindly, so every retry left another line for the
+        same episode with a contradictory status. Measured on the 组合数学
+        library: 1.1.1 appeared four times as failed/failed/done/done, and the
+        surviving `run_dir` cells pointed at an install path that had since
+        moved. A batch driver's summary is read to answer "how far did it get",
+        which an append-only log cannot answer. N is one row per video, so
+        rewriting the file is cheaper than reasoning about partial updates.
+        """
         with _csv_lock:
-            with self.summary.open("a", encoding="utf-8", newline="") as f:
-                csv.writer(f).writerow(row)
+            if len(row) != len(SUMMARY_COLS):
+                # silent column drift is how the header grew asr_s it never got
+                raise ValueError(
+                    f"summary row has {len(row)} fields, expected "
+                    f"{len(SUMMARY_COLS)}: {row}")
+            self._rows[str(row[0])] = list(row)
+            self._write_summary()
 
     def blog(self, tag: str, msg: str) -> None:
         with self.log_lock:
@@ -255,9 +342,13 @@ class Batch:
         s = self.run(
             [self.asr_py, str(HERE / self._asr_script()),
              "--video", str(video), "--out-dir", str(run_dir),
-             *self._asr_model_args(),
+             *asr_backend_args(self.args.asr_backend, self.args.asr_model),
              "--language", "zh",
              "--hotwords", self._effective_hotwords(run_dir)], lg, "A")
+        # kept for the summary row: the column existed in the header from day
+        # one but was never written, so every data row was one field short and
+        # the whole table shifted left (notes_s held a path, run_dir was empty)
+        self._asr_secs[str(run_dir)] = s
         subs = run_dir / "subtitles.json"
         n = len(__import__("json").loads(subs.read_text(encoding="utf-8"))
                 .get("segments", [])) if subs.exists() else 0
@@ -275,13 +366,6 @@ class Batch:
     def _asr_script(self) -> str:
         """funasr is a different engine, not just a different model size."""
         return "asr_funasr.py" if self.args.asr_backend == "funasr" else "asr_caption.py"
-
-    def _asr_model_args(self) -> list[str]:
-        # paraformer-large has no --model/--device/--compute-type: it is
-        # zh-only and runs on CPU. Passing whisper's flags to it is an error.
-        if self.args.asr_backend == "funasr":
-            return []
-        return ["--model", self.args.asr_model]
 
     def fix_homophones(self, video: Path, run_dir: Path, lg: Path) -> None:
         """Repair domain homophones before anything downstream reads the text.
@@ -405,8 +489,9 @@ class Batch:
         log("B", f"({self.done_count}/{self.total}) {status}: {video.name} "
                  f"vlm={s[0]:.0f}s build={s[1]:.0f}s notes={s[2]:.0f}s "
                  f"| ETA {eta_h:.1f}h")
-        self.record([str(video), dur, status, *[f"{x:.0f}" for x in s[:3]],
-                     str(run_dir)])
+        self.record([str(video), dur, status,
+                     f"{self._asr_secs.get(str(run_dir), 0.0):.0f}",
+                     *[f"{x:.0f}" for x in s[:3]], str(run_dir)])
 
 
 def main() -> int:
@@ -418,11 +503,16 @@ def main() -> int:
     ap.add_argument("--root", required=True, type=Path, help="video library root")
     ap.add_argument("--out-root", type=Path, default=Path("runs/batch"))
     ap.add_argument("--asr-model", default="small",
-                    help="faster-whisper size (ignored when --asr-backend=funasr)")
-    ap.add_argument("--asr-backend", default="whisper", choices=["whisper", "funasr"],
+                    help="faster-whisper size (ignored when --asr-backend is "
+                         "funasr or qwen)")
+    ap.add_argument("--asr-backend", default="whisper",
+                    choices=["whisper", "funasr", "qwen"],
                     help="whisper = faster-whisper (GPU, default); funasr = "
                          "Paraformer-large (CPU, better on Mandarin homophones — "
-                         "see asr_funasr.py; needs its own venv, see --asr-python)")
+                         "see asr_funasr.py; needs its own venv, see --asr-python); "
+                         "qwen = Bailian Qwen ASR flash (qwen-audio-3.0-asr-flash, "
+                         "cloud — uploads the extracted audio, resolves the "
+                         "credential from ~/.bailian/config.json)")
     ap.add_argument("--asr-python", default="",
                     help="interpreter for the ASR step only — required with "
                          "--asr-backend funasr, whose torch/funasr do not "
