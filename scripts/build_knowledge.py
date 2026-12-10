@@ -691,6 +691,17 @@ def _dedupe_bullets(lines: list[str]) -> list[str]:
 # the same reason the bullets field needed a worked example to stop collapsing.
 QA_CHUNK = 3000
 
+# A generated "question" must look like a question. Asked to cover every point,
+# the model also emits declarative filler ("整数拆分是指将…", "这段话描述了置换
+# 群 S₃ 的排列结果。") — 16 of 423 cards (3.8%) on the rebuilt library, all of them
+# unusable as recall prompts. Requiring an interrogative marker is deterministic
+# and catches exactly that class.
+_Q_MARK = re.compile(r"[?？]|什么|如何|为什么|哪|几|是否|吗|多少|怎么")
+
+
+def looks_like_question(q: str) -> bool:
+    return bool(_Q_MARK.search(q or ""))
+
 
 def build_qa(ask, host: str, instruction: str, sublabel: str, sub: str,
              cap: int) -> str:
@@ -703,6 +714,7 @@ def build_qa(ask, host: str, instruction: str, sublabel: str, sub: str,
             collected.extend(_strip_echo(
                 [ln for ln in _strip_fence(resp).splitlines() if ln.strip()]))
     pairs = _dedupe_qa_pairs(_parse_qa_pairs(collected))
+    pairs = [(q, a) for q, a in pairs if looks_like_question(q)]
     return "\n".join(f"Q: {q}\nA: {a}" for q, a in pairs[:cap])
 
 

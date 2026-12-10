@@ -469,6 +469,24 @@ def test_repeated_questions_within_one_episode_are_deduped():
     assert out.count("Q:") == 1
 
 
+def test_statement_shaped_questions_are_dropped():
+    """Asked to cover everything, the model also writes declarative filler.
+
+    Verbatim from the rebuilt library (16 of 423 cards): "整数拆分是指将一个正
+    整数拆分成若干个正整数之和。" and "这段话描述了置换群 S₃ 的排列结果。" — both
+    useless as recall prompts.
+    """
+    def ask(host, prompt):
+        return ("Q: 整数拆分是指将一个正整数拆分成若干个正整数之和。\n"
+                "A: 定义如此。\n"
+                "Q: 这段话描述了置换群 S₃ 的排列结果。\nA: 是的。\n"
+                "Q: 母函数是什么？\nA: 一种计数工具。")
+
+    out = bk.build_qa(ask, "ignored", "INSTR", "字幕", "x" * 4000, cap=10)
+    assert out.count("Q:") == 1
+    assert "母函数是什么" in out
+
+
 def test_a_bullet_restated_at_another_timestamp_is_dropped():
     """The collapse signature: same sentence, different timestamp each time.
 
