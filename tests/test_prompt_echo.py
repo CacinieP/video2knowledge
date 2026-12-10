@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from pathlib import Path
 
 import pytest
 
@@ -323,6 +324,7 @@ def test_existing_rows_are_preserved_on_load(tmp_path):
     "| ... | ... |",            # 35
     "| -- |",
     "| 无文字",
+    "| n | ... | ... |",        # 7.2.3: one variable beside two ellipses
 ])
 def test_model_invented_placeholder_headers_are_dropped(row):
     """The prompt's `| 列 | 列 |` is gone, so the model invents its own header
@@ -422,6 +424,49 @@ def test_bullets_prompt_still_shows_what_each_field_holds():
 def test_a_copied_field_example_is_dropped():
     copied = "- **示例词** 画面：画面上的一个事实｜讲解：讲师补充的一句话 [00:00]"
     assert bk._strip_echo([copied]) == []
+
+
+
+
+# --------------------------------------------------------------------------
+# 8. Q&A: chunked per section, with no example to copy
+# --------------------------------------------------------------------------
+
+def test_qa_prompt_has_no_worked_example_to_copy():
+    """The old example shipped as real cards in 7 documents."""
+    assert "协作是成就伟业" not in bk.QA_PROMPT_ZH
+    assert "示例" not in bk.QA_PROMPT_ZH
+    assert "覆盖" in bk.QA_PROMPT_ZH
+
+
+def test_qa_is_generated_per_chunk_not_in_one_shot():
+    """One shot over a 10k-char transcript yields 2 pairs; per chunk yields 9-10.
+
+    Measured on 3.1.1 and 6.1.1 with the same model and the same instruction, so
+    the count here is about the wrapper, not the prompt.
+    """
+    calls: list[int] = []
+
+    def ask(host, prompt):
+        calls.append(len(prompt))
+        n = len(calls)
+        return f"Q: 问题{n}是什么？\nA: 答案{n}。"
+
+    sub = "\n".join(f"[00:{i // 60:02d}] 第 {i} 句字幕内容，讲一个具体知识点"
+                    for i in range(300))
+    out = bk.build_qa(ask, "ignored", "INSTR", "字幕", sub, cap=10)
+    assert len(calls) > 1, "long material must be split"
+    # one canned pair per chunk, so the count tracks the calls, not the cap
+    assert sum(1 for ln in out.splitlines() if ln.startswith("Q:")) == len(calls)
+
+
+def test_repeated_questions_within_one_episode_are_deduped():
+    def ask(host, prompt):
+        return "Q: 母函数是什么？\nA: 一种计数工具。"
+
+    out = bk.build_qa(ask, "ignored", "INSTR", "字幕",
+                      "x" * 4000, cap=10)
+    assert out.count("Q:") == 1
 
 
 def test_a_bullet_restated_at_another_timestamp_is_dropped():

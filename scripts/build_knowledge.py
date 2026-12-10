@@ -220,6 +220,12 @@ def _is_table_skeleton(line: str) -> bool:
         return True
     if all(c in _DASH_CELLS for c in real):
         return True
+    # Two or more ellipsis/dash cells mean an empty table even when one cell
+    # holds a variable: `| n | ... | ... |` shipped in 7.2.3 and survived the
+    # "all cells are placeholders" test. Real two-cell tables (`| 6 | 5 |`) have
+    # no ellipsis at all, so they are unaffected.
+    if sum(1 for c in real if c in _DASH_CELLS) >= 2:
+        return True
     return all(c.lower() in _PLACEHOLDER_CELLS for c in real)
 
 
@@ -587,7 +593,11 @@ _ECHO_RE = re.compile(
     r"|合理估计不等于不准确|完整/中立/准确"
     # The field-describing example that replaced it: if a model copies it, the
     # bullet says "画面上的一个事实" — the placeholder, not the video.
-    r"|示例词|画面上的一个事实|讲师补充的一句话")
+    r"|示例词|画面上的一个事实|讲师补充的一句话"
+    # The `qa` prompt's old worked example, which shipped as real Q&A cards in
+    # 7 documents ("Q: 这段话的核心观点是什么? A: 协作是成就伟业的关键。"), plus the
+    # filler questions the model invents when it has nothing to ask.
+    r"|这段话的核心观点|协作是成就伟业|^Q[:：]\s*答案(是什么|在哪里)")
 
 
 def _strip_echo(lines: list[str]) -> list[str]:
@@ -670,6 +680,30 @@ def _dedupe_bullets(lines: list[str]) -> list[str]:
         seen.add(key)
         out.append(line)
     return out
+
+
+# Q&A is generated per chunk, not in one shot over the whole transcript.
+#
+# A 1B model asked for "6 to 10 pairs" over a 10k-char transcript returns **2**
+# (measured on 3.1.1 and 6.1.1); asked per ~3k-char chunk with "涵盖这段的每个
+# 知识点，2-4 组" it returns 9 and 10. Chunking here is not about the context
+# window — it is what makes the model enumerate instead of summarise, which is
+# the same reason the bullets field needed a worked example to stop collapsing.
+QA_CHUNK = 3000
+
+
+def build_qa(ask, host: str, instruction: str, sublabel: str, sub: str,
+             cap: int) -> str:
+    """Chunked Q&A; returns "Q:/A:" blocks, deduped and capped by pairs."""
+    chunks = _chunk_lines(sub, QA_CHUNK) if len(sub) > QA_CHUNK else [sub]
+    collected: list[str] = []
+    for ch in chunks:
+        resp = ask(host, instruction + f"\n\n{sublabel}:\n" + ch)
+        if resp and len(resp.strip()) > 3:
+            collected.extend(_strip_echo(
+                [ln for ln in _strip_fence(resp).splitlines() if ln.strip()]))
+    pairs = _dedupe_qa_pairs(_parse_qa_pairs(collected))
+    return "\n".join(f"Q: {q}\nA: {a}" for q, a in pairs[:cap])
 
 
 def _merge_list_items(items: list[str], max_n: int) -> str:
@@ -806,6 +840,26 @@ BULLETS_PROMPT_ZH = (
 )
 
 
+# The `qa` instruction is a module constant so that "no worked example" is a
+# testable property rather than a comment. The previous version ended with
+# "示例：Q: 这段话的核心观点是什么? A: 协作是成就伟业的关键。" and that pair was
+# copied into 7 documents as if the lecturer had said it — the same defect the
+# bullets field had. Volume is handled by chunking (build_qa), not by an example.
+QA_PROMPT_ZH = (
+    "任务：基于下面这段视频字幕，设计中文问答，用于学习测试。\n"
+    "严格要求（必须遵守）：\n"
+    "- 每组两行：第一行 `Q: 问题`，第二行 `A: 答案`\n"
+    "- 问题和答案都必须能从字幕中找到依据，禁止编造字幕里没有的内容\n"
+    "- 问题用疑问句(如\"如何...?\"\"...是什么?\"\"在哪里...?\")\n"
+    "- 答案用自然语言回答，不要照抄字幕原句，但内容必须忠于字幕\n"
+    "- 只输出问答，不要前缀、不要编号、不要解释\n"
+    "- 这段材料讲到的每个知识点/事件都要覆盖到，写出 2-4 组；"
+    "写不出依据的题一律不出\n"
+    "- 问题必须指向具体的对象、时间、步骤或结论，"
+    "不要问\"这段话的核心观点是什么\"这类空问题"
+)
+
+
 def build_analysis(host: str, model: str | None, raw_text: str, source: str,
                    lang: str = "zh", char_limit: int = 0,
                    cache: _LLMCache | None = None) -> dict:
@@ -876,17 +930,7 @@ def build_analysis(host: str, model: str | None, raw_text: str, source: str,
              "- 只输出列表\n"
              "- 示例：`- 明确目标能提升专注力与成效`"),
             ("bullets", BULLETS_PROMPT_ZH),
-            ("qa",
-             "任务：基于下面这段视频字幕，设计6到10组中文问答，用于学习测试。\n"
-             "严格要求（必须遵守）：\n"
-             "- 每组两行：第一行 `Q: 问题`，第二行 `A: 答案`\n"
-             "- 问题和答案都必须能从字幕中找到依据，禁止编造字幕里没有的内容\n"
-             "- 问题用疑问句(如\"如何...?\"\"...是什么?\"\"在哪里...?\")\n"
-             "- 答案用自然语言回答，不要照抄字幕原句，但内容必须忠于字幕\n"
-             "- 只输出问答，不要前缀、不要编号、不要解释\n"
-             "- 示例（通用示例，非字幕内容）：\n"
-             "  Q: 这段话的核心观点是什么?\n"
-             "  A: 协作是成就伟业的关键。"),
+            ("qa", QA_PROMPT_ZH),
             ("glossary",
              "任务：从下面这段视频字幕中，提取最重要的术语/专有名词。\n"
              "要求：\n"
@@ -974,20 +1018,20 @@ def build_analysis(host: str, model: str | None, raw_text: str, source: str,
     CAPS = _caps_for(sub)
     for key, instruction in tasks:
         try:
-            if long_mode and key in LIST_FIELDS:
+            if key == "qa":
+                # Always chunked, whatever the length: one shot over a 10k-char
+                # transcript yields 2 pairs, per-chunk yields 9-10 (measured).
+                body = build_qa(ask, host, instruction, sublabel, sub, CAPS["qa"])
+                fields[key] = body or _heuristic_fallback(raw_text, {key: ""})[key]
+            elif long_mode and key in LIST_FIELDS:
                 collected = []
                 for ch in chunks:
                     resp = ask(host, instruction + f"\n\n{sublabel}:\n" + ch)
                     if resp and len(resp.strip()) > 3:
                         collected.extend(_strip_echo(
                             [l for l in _strip_fence(resp).splitlines() if l.strip()]))
-                if key == "qa":
-                    pairs = _dedupe_qa_pairs(_parse_qa_pairs(collected))
-                    items = [f"Q: {q}\nA: {a}" for q, a in pairs]
-                    budget = CAPS[key] * 2  # 2 lines per pair
-                else:
-                    items = _merge_list_items(collected, 100_000).splitlines()
-                    budget = CAPS[key]
+                items = _merge_list_items(collected, 100_000).splitlines()
+                budget = CAPS[key]
                 # global re-rank (summary is computed first, so it is ready):
                 # restores cross-chunk order and merges chunk-boundary dupes
                 reranked = _rerank_list(host, model, key, items,
@@ -1006,9 +1050,6 @@ def build_analysis(host: str, model: str | None, raw_text: str, source: str,
                             reranked = spread
                 if reranked:
                     fields[key] = reranked
-                elif key == "qa":
-                    fields[key] = "\n".join(f"Q: {q}\nA: {a}"
-                                            for q, a in pairs[:CAPS[key]])
                 else:
                     merged = _merge_list_items(items, CAPS[key])
                     fields[key] = merged if merged else _heuristic_fallback(raw_text, {key: ""})[key]
