@@ -249,6 +249,12 @@ def _batch_with(tmp_path: Path) -> batch.Batch:
         b._write_summary()
     return b
 
+    b._rows = {}
+    b._asr_secs = {}
+    if not b.summary.exists():
+        b._write_summary()
+    return b
+
 
 def _row(video: str, status: str, run_dir: str = "/runs/a") -> list:
     return [video, "6", status, "63", "0", "23", "0", run_dir]
@@ -292,4 +298,60 @@ def test_existing_rows_are_preserved_on_load(tmp_path):
     b.record(_row("/v/new.mp4", "done"))        # must not clobber history
     text = p.read_text(encoding="utf-8")
     assert "/v/old.mp4" in text and "/v/new.mp4" in text
+
+
+
+# --------------------------------------------------------------------------
+# 6. bullets: no content example — but not example-free either
+# --------------------------------------------------------------------------
+
+def test_bullets_prompt_has_no_real_content_to_copy():
+    """Regression for the shipped defect: the example was lecture-shaped."""
+    assert "可靠性" not in bk.BULLETS_PROMPT_ZH
+    assert "合理估计" not in bk.BULLETS_PROMPT_ZH
+
+
+def test_bullets_prompt_still_shows_what_each_field_holds():
+    """Deleting the example entirely was WORSE, not better.
+
+    Measured on 1.1.1 (6 min, same model, same material): with no example the
+    model collapsed onto one sentence repeated 12× with a different [mm:ss]
+    each time — 1 distinct topic, 4 distinct sentences. With a field-describing
+    example: 12 bullets, 3 distinct topics, 12 distinct sentences.
+    """
+    prompt = bk.BULLETS_PROMPT_ZH
+    assert "示例词" in prompt
+    assert "画面上的一个事实" in prompt
+    assert "讲师补充的一句话" in prompt
+
+
+def test_a_copied_field_example_is_dropped():
+    copied = "- **示例词** 画面：画面上的一个事实｜讲解：讲师补充的一句话 [00:00]"
+    assert bk._strip_echo([copied]) == []
+
+
+def test_a_bullet_restated_at_another_timestamp_is_dropped():
+    """The collapse signature: same sentence, different timestamp each time.
+
+    Plain text dedupe cannot see it, because the strings differ — which is how
+    12 copies of one fact reached a rendered document.
+    """
+    lines = [
+        "- **博大** 组合数学是研究生基础理论课 [02:11]",
+        "- **博大** 组合数学是研究生基础理论课 [03:24]",
+        "- **博大** 组合数学是研究生基础理论课 [05:20]",
+        "- **目录** 画面：目录结构｜讲解：章节划分 [01:06]",
+    ]
+    out = bk._dedupe_bullets(lines)
+    assert len(out) == 2
+    assert out[0].endswith("[02:11]")     # the first occurrence is kept
+    assert "目录" in out[1]
+
+
+def test_distinct_bullets_on_the_same_topic_survive():
+    lines = [
+        "- **母函数** 画面：G(x) 定义｜讲解：系数即方案数 [09:11]",
+        "- **母函数** 画面：形式幂级数｜讲解：不关心收敛性 [10:08]",
+    ]
+    assert len(bk._dedupe_bullets(lines)) == 2
 

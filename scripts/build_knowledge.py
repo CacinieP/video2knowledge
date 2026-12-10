@@ -515,7 +515,10 @@ _ECHO_RE = re.compile(
     # The example is gone from the prompt; the fingerprint stays so a cached
     # response, a resumed run, or a model that still has it memorised cannot
     # ship it.
-    r"|合理估计不等于不准确|完整/中立/准确")
+    r"|合理估计不等于不准确|完整/中立/准确"
+    # The field-describing example that replaced it: if a model copies it, the
+    # bullet says "画面上的一个事实" — the placeholder, not the video.
+    r"|示例词|画面上的一个事实|讲师补充的一句话")
 
 
 def _strip_echo(lines: list[str]) -> list[str]:
@@ -577,6 +580,27 @@ class _LLMCache:
 def _strip_fence(resp: str) -> str:
     cleaned = re.sub(r"^```[a-zA-Z]*\s*\n?", "", resp.strip())
     return re.sub(r"\n?```\s*$", "", cleaned).strip()
+
+
+def _dedupe_bullets(lines: list[str]) -> list[str]:
+    """Collapse bullets that restate the same point at another timestamp.
+
+    When a small model loses its format anchor it collapses onto one sentence
+    and re-emits it with a different `[mm:ss]` each time — 12 copies of
+    "组合数学是…研究生基础理论课" in one document. The plain text dedupe in
+    `_merge_list_items` cannot see it, because the timestamps differ, so the
+    repeat survives all the way into the rendered document.
+    """
+    seen: set[str] = set()
+    out: list[str] = []
+    for line in lines:
+        body = re.sub(r"\[\d{1,2}:\d{2}(?::\d{2})?\]", "", line)
+        key = re.sub(r"\s+", "", body)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(line)
+    return out
 
 
 def _merge_list_items(items: list[str], max_n: int) -> str:
@@ -687,6 +711,32 @@ def _even_spread_ts(items: list[str], budget: int) -> str:
     return "\n".join(ts_items[round(j * step)][1] for j in range(budget))
 
 
+BULLETS_PROMPT_ZH = (
+    "任务：下面这段视频材料中，🎙️ 开头的是讲师原声字幕，🖼️ 开头的是同时刻"
+    "幻灯片画面内容（文字/表格/公式）。请把两侧信息融合，输出最多10条要点速览，"
+    "每条同时体现画面上的知识与讲解中的补充。\n"
+    "要求：\n"
+    "- 每行格式 `- **<主题词>** 画面：<幻灯片要点>｜讲解：<讲师的关键补充/案例/提醒> [mm:ss]`\n"
+    "- 画面与讲解各不超过25字，取实质内容；材料中没有 🖼️ 行时省略画面部分，"
+    "格式改为 `- **<主题词>** <讲解要点> [mm:ss]`\n"
+    "- 时间戳取该要点出现的时刻，原样保留\n"
+    "- 只输出列表，不要前缀\n"
+    "- 主题词是这条要点的名字（2-6 字），一条一个，不要复用\n"
+    # The example must teach the FIELDS, not supply content — this prompt has
+    # shipped two different defects, both measured on one 6-minute episode with
+    # the same model and material:
+    #   - a fully-formed content example ("**可靠性** 画面：完整/中立/准确
+    #     三要素…[01:07]") was copied verbatim into 49/96 documents;
+    #   - deleting the example altogether made the model collapse onto one
+    #     sentence repeated 12× with a different [mm:ss] each time (1 distinct
+    #     topic, 4 distinct sentences), which the text dedupe could not see.
+    # An example that describes what each field holds has neither problem:
+    # 12 bullets, 3 distinct topics, 12 distinct sentences.
+    "- 示例只示意每个字段该写什么，不是本视频内容："
+    "`- **示例词** 画面：画面上的一个事实｜讲解：讲师补充的一句话 [00:00]`"
+)
+
+
 def build_analysis(host: str, model: str | None, raw_text: str, source: str,
                    lang: str = "zh", char_limit: int = 0,
                    cache: _LLMCache | None = None) -> dict:
@@ -756,24 +806,7 @@ def build_analysis(host: str, model: str | None, raw_text: str, source: str,
              "- 要点是提炼后的结论，禁止照抄字幕原句\n"
              "- 只输出列表\n"
              "- 示例：`- 明确目标能提升专注力与成效`"),
-            ("bullets",
-             "任务：下面这段视频材料中，🎙️ 开头的是讲师原声字幕，🖼️ 开头的是同时刻"
-             "幻灯片画面内容（文字/表格/公式）。请把两侧信息融合，输出最多10条要点速览，"
-             "每条同时体现画面上的知识与讲解中的补充。\n"
-             "要求：\n"
-             "- 每行格式 `- **<主题词>** 画面：<幻灯片要点>｜讲解：<讲师的关键补充/案例/提醒> [mm:ss]`\n"
-             "- 画面与讲解各不超过25字，取实质内容；材料中没有 🖼️ 行时省略画面部分，"
-             "格式改为 `- **<主题词>** <讲解要点> [mm:ss]`\n"
-             "- 时间戳取该要点出现的时刻，原样保留\n"
-             "- 只输出列表，不要前缀\n"
-             # No worked example here on purpose. The previous version shipped a
-             # fully-formed demo bullet and small models copy the *example*, not
-             # the format: 49/96 组合数学 documents carried the example sentence
-             # verbatim as if the lecturer had said it (62/96 in some
-             # paraphrase, several truncated: "**可靠性** 画面：三").
-             # The format line above already specifies the shape, so an example
-             # only adds a way to poison the output.
-             "- <主题词> 必须是本段材料里真实出现的概念，不要借用示例或通用词"),
+            ("bullets", BULLETS_PROMPT_ZH),
             ("qa",
              "任务：基于下面这段视频字幕，设计6到10组中文问答，用于学习测试。\n"
              "严格要求（必须遵守）：\n"
@@ -960,6 +993,14 @@ def build_analysis(host: str, model: str | None, raw_text: str, source: str,
     for key in LIST_FIELDS:
         if fields.get(key):
             fields[key] = "\n".join(_strip_echo(fields[key].splitlines()))
+    if fields.get("bullets"):
+        lines = fields["bullets"].splitlines()
+        kept = _dedupe_bullets(lines)
+        if len(kept) < len(lines):
+            print(f"[v2k] bullets: dropped {len(lines) - len(kept)} line(s) that "
+                  f"restated another bullet at a different timestamp",
+                  file=sys.stderr)
+        fields["bullets"] = "\n".join(kept)
     return fields
 
 
