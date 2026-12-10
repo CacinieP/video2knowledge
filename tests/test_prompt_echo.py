@@ -363,6 +363,25 @@ def test_a_legacy_seven_field_row_is_shifted_not_padded():
     assert out[7] == "/runs/a"
 
 
+def test_a_row_padded_by_the_broken_version_is_shifted_back():
+    """The half-fixed shape: 8 fields, but the path sits under notes_s.
+
+    Written by the pad-at-the-end version, so length alone cannot identify it —
+    the signature is "last column empty, 7th column looks like a path".
+    """
+    padded = ["/v/a.mp4", "6", "done", "12", "23", "45", "/runs/a", ""]
+    out = batch._migrate_row(padded)
+    assert len(out) == len(batch.SUMMARY_COLS)
+    assert out[3] == ""             # asr_s unknown
+    assert out[4:7] == ["12", "23", "45"]
+    assert out[7] == "/runs/a"
+
+
+def test_a_current_row_is_left_alone():
+    good = ["/v/a.mp4", "6", "done", "19", "102", "0", "12", "/runs/a"]
+    assert batch._migrate_row(good) == good
+
+
 
 def test_distinct_bullets_on_the_same_topic_survive():
     lines = [

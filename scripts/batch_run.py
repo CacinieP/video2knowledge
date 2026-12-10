@@ -192,13 +192,18 @@ def _migrate_row(row: list) -> list:
 
     Rows written before `asr_s` was populated had 7 fields for an 8-column
     header, so everything after `status` sat one column to the left (the path
-    landed under `notes_s`). Padding at the end would keep that shift and put an
-    empty string where the path belongs, so the missing value is inserted at its
-    real position instead: the ASR timing we never recorded was column 4.
+    landed under `notes_s`). Padding at the end keeps that shift and leaves
+    `run_dir` empty — the very symptom being fixed — so the missing value is
+    inserted at its real position: the ASR timing we never recorded was column 4.
     """
     if len(row) == len(SUMMARY_COLS) - 1:
         return row[:3] + [""] + row[3:]
-    return (row + [""] * len(SUMMARY_COLS))[:len(SUMMARY_COLS)]
+    row = (row + [""] * len(SUMMARY_COLS))[:len(SUMMARY_COLS)]
+    # Already 8 fields, but written by the pad-at-the-end version: the path sits
+    # under notes_s and run_dir is empty. Detected by shape, not by version.
+    if not row[7] and "/" in row[6]:
+        return [row[0], row[1], row[2], ""] + row[3:7]
+    return row
 
 
 class Batch:
