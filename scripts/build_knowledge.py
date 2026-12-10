@@ -164,13 +164,30 @@ def _dedup_visual_blocks(blocks: list[dict]) -> list[dict]:
 # 3rd+ copy of a line repeated to the token budget). Real formulas are passed
 # through verbatim or dropped with their frame — they are never "corrected",
 # because a wrong repair on real mathematics is worse than an honest gap.
-_PLACEHOLDER_CELLS = {"列", "列1", "列2", "col", "column", "header", "表头"}
+_PLACEHOLDER_CELLS = {"列", "列1", "列2", "行", "行1", "行2",
+                      "col", "column", "header", "表头"}
+_DASH_CELLS = {"...", "…", "···", "--", "—", "-", "–"}
 
 # The OCR prompt is allowed exactly one empty answer. A compliant model still
 # emits it as an *extra line* beside real content ("…G(x)=…\n无文字"), so it is
 # filtered line by line rather than only as a whole-frame value. Left in, it
 # becomes a knowledge bullet about nothing.
 OCR_NO_TEXT = {"无文字", "无文字。", "（无文字）", "(无文字)", "无文本", "none", "n/a"}
+
+# A bare number with 6+ decimal places. Deliberately NOT integers: 7+ digit
+# integers are real content here (h(64)=18446744073709551615 is 2^64-1, and
+# 21493760=21296876+196883+1 is the Monster moonshine relation), so a blanket
+# "long number = noise" rule would delete real mathematics. A *cluster* of
+# 9-decimal values, on the other hand, only appears when the model is decoding a
+# frame that has no text at all.
+_BARE_LONG_DECIMAL = re.compile(r"^\s*[-•·]?\s*\d+\.\d{6,}\s*$")
+
+# Used by the grounding check: a long decimal or zero-run that the narration
+# never contains. `_LONG_INT` is what we look for in the transcript, not what we
+# delete — see _ungrounded_numeric_noise.
+_LONG_DECIMAL = re.compile(r"\d+\.\d{6,}")
+_ZERO_RUN = re.compile(r"0{6,}")
+_LONG_INT = re.compile(r"\d{6,}")
 
 
 def _is_no_text(line: str) -> bool:
@@ -188,6 +205,13 @@ def _is_table_skeleton(line: str) -> bool:
     if not real:
         return True
     if all(re.fullmatch(r":?-{3,}:?", c) for c in real):
+        return True
+    # The prompt's skeleton is gone, but a model still writes a generic header
+    # for an empty table: `| 行 | 列 |`, `| 无文字 | 无文字 |`, `| ... | ... |`.
+    # Measured on the rebuilt library: 12 + 34 + 35 such rows across 16 episodes.
+    if all(_is_no_text(c) for c in real):
+        return True
+    if all(c in _DASH_CELLS for c in real):
         return True
     return all(c.lower() in _PLACEHOLDER_CELLS for c in real)
 
@@ -228,17 +252,54 @@ def strip_degenerate_visual(text: str) -> str:
     # a table that lost every cell it had is still a skeleton
     if all(set(l.strip()) <= set("|-: ") for l in out):
         return ""
+    # A cluster of bare long decimals means the whole block came from a decode
+    # loop over a frame with no real text, so the block goes — not just those
+    # lines. Measured on the rebuilt library: 10 of the first 37 episodes had two
+    # or more such lines reach 画面要点 ("675.136580833", "4479.493972783"), and
+    # the invented formula sitting next to them came from the same loop.
+    if sum(1 for l in out if _BARE_LONG_DECIMAL.match(l)) >= 2:
+        return ""
     return "\n".join(out)
 
 
+def _ungrounded_numeric_noise(line: str, heard: set[str]) -> bool:
+    """True for a line carrying a long decimal / zero-run nobody ever said.
+
+    On a frame with no legible text the model emits decimal noise
+    ("675.738650933", "00000000"). The lecture's own numbers are spoken, so a
+    long decimal that appears nowhere in the transcript is an artefact.
+
+    Deliberately narrow, because a wrong deletion costs real content: the rule
+    fires only on >=6 fractional digits or >=6 zeros, and never on plain
+    integers. Measured on 37 rebuilt episodes it drops 169 lines, all of them
+    that shape, while h(64)=18446744073709551615, the j(τ) expansion and
+    21493760=21296876+196883+1 survive.
+    """
+    if not (_LONG_DECIMAL.search(line) or _ZERO_RUN.search(line)):
+        return False
+    return not (set(_LONG_INT.findall(line)) & heard)
+
+
 def build_visual_timeline(blocks: list[dict], host: str, model: str | None,
-                          lang: str = "zh") -> str:
+                          lang: str = "zh", transcript: str = "") -> str:
     """Produce a concise timestamped list of on-screen key content from the merged
     visual blocks. Asks the LLM to condense each DISTINCT slide's OCR into one line;
     if no model is reachable, emits the raw blocks (truncated per block)."""
     if not blocks:
         return ""
     blocks = _dedup_visual_blocks(blocks)
+    # Decimal noise is the signature of a decode loop on a blank frame; drop the
+    # offending lines (not the whole block) so the real text beside them stays.
+    heard = set(_LONG_INT.findall(transcript or ""))
+    grounded = []
+    for b in blocks:
+        kept = "\n".join(l for l in b["text"].splitlines()
+                         if not _ungrounded_numeric_noise(l, heard))
+        if kept.strip():
+            grounded.append({**b, "text": kept})
+    blocks = grounded
+    if not blocks:
+        return ""
     label = "画面内容" if lang == "zh" else "on-screen content"
     task = ("任务：下面是视频画面不同时刻的逐字转写（含表格/公式/数字）。请把每一帧"
             "浓缩成一行，格式 `- [mm:ss] <该画面最核心的内容，≤30字，必须保留关键数字与五行/数字组合>`。"
@@ -1354,7 +1415,9 @@ def main() -> int:
               f"; interleaved raw_text {len(raw_text)} chars, "
               f"cap {char_limit}; summarizing with {args.model}...", file=sys.stderr)
         visual_timeline = build_visual_timeline(
-            merged_data.get("visual_blocks", []), args.host, args.model, lang=args.lang)
+            merged_data.get("visual_blocks", []), args.host, args.model,
+            lang=args.lang,
+            transcript="\n".join(s.get("text", "") for s in mseg))
         # source name reflects fusion
         segs = mseg
         source = f"{args.merged.name} ({merged_data.get('asr_count','?')} ASR + {merged_data.get('visual_count','?')} visual)"

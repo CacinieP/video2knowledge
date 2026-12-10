@@ -302,7 +302,89 @@ def test_existing_rows_are_preserved_on_load(tmp_path):
 
 
 # --------------------------------------------------------------------------
-# 6. bullets: no content example — but not example-free either
+# 6. the model's own placeholder headers, and the numeric-hallucination block
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("row", [
+    "| 行 | 列 |",              # 12 occurrences across the rebuilt library
+    "| 无文字 | 无文字 |",       # 34
+    "| ... | ... |",            # 35
+    "| -- |",
+    "| 无文字",
+])
+def test_model_invented_placeholder_headers_are_dropped(row):
+    """The prompt's `| 列 | 列 |` is gone, so the model invents its own header
+    for an empty table. Measured on the rebuilt library: three families, 81 rows
+    across 16 episodes."""
+    assert bk.strip_degenerate_visual(row) == ""
+
+
+@pytest.mark.parametrize("row", ["| 6 | 5 |", "| 1 | 1 |", "| 15 | 15 |"])
+def test_a_real_two_cell_table_is_kept(row):
+    assert bk.strip_degenerate_visual(row) == row
+
+
+def test_long_integers_are_real_mathematics_here():
+    """A blanket "7+ digits = noise" rule would delete real content.
+
+    Both of these are genuine slides in the 组合数学 library — the first is 2^64-1,
+    the second is the Monster moonshine relation. So the numeric guard targets
+    *decimal fractions only*.
+    """
+    for row in ("h(64)=18446744073709551615", "21493760=21296876+196883+1"):
+        assert bk.strip_degenerate_visual(row) == row
+
+
+def test_a_cluster_of_long_decimals_condemns_the_block():
+    """The signature of a decode loop over a frame with no text.
+
+    Measured: 10 of the first 37 rebuilt episodes carried two or more bare
+    9-decimal values into 画面要点, next to an invented formula from the same
+    loop. The block goes, not just the numbers — but a single such value is
+    kept, because one constant can be real.
+    """
+    block = "P² = (81·265024288)/(8-3)¹ = 336.29\n675.136580833\n710.578608103"
+    assert bk.strip_degenerate_visual(block) == ""
+    assert bk.strip_degenerate_visual("851.835424072") == "851.835424072"
+
+
+def test_decimal_noise_that_nobody_said_is_dropped():
+    """The leading lines of 画面要点 came from exactly this shape (169 lines)."""
+    heard = set(bk._LONG_INT.findall("我们有两粒骰子，掷出6点有5种方法"))
+    assert bk._ungrounded_numeric_noise("675.738650933", heard)
+    assert bk._ungrounded_numeric_noise("00000000", heard)
+    assert bk._ungrounded_numeric_noise("4479.493727783", heard)
+
+
+def test_the_rule_does_not_reach_formula_shaped_lines():
+    """Documented boundary, pinned so nobody assumes more than it does.
+
+    "P² = (81)²85029248 / (8 - 3) = 336.29" is an invented formula with an
+    8-digit integer; it has no long decimal and no zero-run, so this rule lets
+    it through. Widening the rule to any ungrounded >=6-digit integer would also
+    delete 21493760=21296876+196883+1 (real), so the line stays and the
+    limitation is reported instead of being papered over.
+    """
+    heard = set(bk._LONG_INT.findall("我们有两粒骰子，掷出6点有5种方法"))
+    assert not bk._ungrounded_numeric_noise(
+        "P² = (81)²85029248 / (8 - 3) = 336.29", heard)
+
+
+def test_a_number_the_lecturer_actually_said_is_kept():
+    heard = set(bk._LONG_INT.findall("这个数是 262500"))
+    assert not bk._ungrounded_numeric_noise("P² = 81 / (262500 / 99)", heard)
+
+
+def test_real_big_integers_are_never_touched_by_the_grounding_rule():
+    """No long decimal, no zero-run → the rule cannot fire, said or not."""
+    for line in ("h(64)=18446744073709551615",
+                 "21493760=21296876+196883+1",
+                 "| 6 | 5 |"):
+        assert not bk._ungrounded_numeric_noise(line, set())
+
+
+# --------------------------------------------------------------------------
+# 7. bullets: no content example — but not example-free either
 # --------------------------------------------------------------------------
 
 def test_bullets_prompt_has_no_real_content_to_copy():
