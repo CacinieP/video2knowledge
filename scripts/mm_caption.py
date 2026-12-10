@@ -209,7 +209,8 @@ def caption_frame(host: str, model: str, jpg: Path, prompt: str, ocr: bool) -> s
         f"{host}/api/generate",
         {"model": model, "prompt": prompt, "images": [b64],
          "stream": False, "think": False,
-         "options": {"temperature": 0.2, "num_predict": num_predict}},
+         "options": {"temperature": 0.2, "num_predict": num_predict,
+                     "num_ctx": 16384}},
     )
     text = resp.get("response", "").strip()
     # Fallback cleanup in case the model still leaks a reasoning chain.
@@ -364,7 +365,14 @@ def main() -> int:
     last_t = frames[-1]["t"] if frames else 0.0
     for i, fr in enumerate(frames):
         t0 = time.time()
-        text = caption_frame(args.host, args.model, Path(fr["file"]), prompt, args.prompt_ocr)
+        try:
+            text = caption_frame(args.host, args.model, Path(fr["file"]), prompt, args.prompt_ocr)
+        except Exception as e:
+            # a frame the VLM cannot handle (e.g. repetition-limit abort on
+            # dense symbol grids) must not kill the whole video
+            print(f"[mm] {i+1}/{len(frames)} @ {fr['t']:.1f}s: skipped "
+                  f"({type(e).__name__}: {e})", file=sys.stderr)
+            continue
         elapsed = time.time() - t0
         if ocr_gate:
             # A blank slide still yields a document: the prompt's table skeleton,
@@ -414,7 +422,18 @@ def main() -> int:
                     prev_kept = c
                 elif c["start"] > s["t"] and next_kept is None:
                     next_kept = c
-            text = caption_frame(args.host, args.model, f, prompt, True)
+            try:
+                text = caption_frame(args.host, args.model, f, prompt, True)
+            except Exception as e:
+                # The appeal pass is a *recovery* for frames the hash gate
+                # dropped; it must never be able to lose the frames that were
+                # already accepted. Observed: one suspect frame made the local
+                # server answer HTTP 500, the exception escaped here (this call
+                # was the only unwrapped caption_frame in the file) and the
+                # whole episode failed after 90 s of good OCR.
+                print(f"[mm] appeal @ {s['t']:.1f}s skipped "
+                      f"({type(e).__name__}: {e})", file=sys.stderr)
+                continue
             differs_prev = prev_kept is None or ocr_texts_differ(
                 prev_kept["text"], text, args.ocr_dedup_threshold)
             differs_next = next_kept is None or ocr_texts_differ(
