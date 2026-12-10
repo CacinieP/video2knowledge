@@ -173,6 +173,34 @@ def load_hotwords(spec: str) -> str:
     return spec
 
 
+def asr_backend_args(backend: str, asr_model: str) -> list[str]:
+    """CLI args that select the ASR engine for asr_caption.py.
+
+    whisper → faster-whisper with the requested size; funasr → its own script
+    (no whisper flags); qwen → the Bailian / Qwen ASR flash backend, whose
+    API key comes from the environment (asr_caption.py reads it by name).
+    """
+    if backend == "qwen":
+        return ["--backend", "qwen-asr", "--api-key-env", "DASHSCOPE_API_KEY"]
+    if backend == "funasr":
+        return []
+    return ["--model", asr_model]
+
+
+def _migrate_row(row: list) -> list:
+    """Place an older summary row into the current columns.
+
+    Rows written before `asr_s` was populated had 7 fields for an 8-column
+    header, so everything after `status` sat one column to the left (the path
+    landed under `notes_s`). Padding at the end would keep that shift and put an
+    empty string where the path belongs, so the missing value is inserted at its
+    real position instead: the ASR timing we never recorded was column 4.
+    """
+    if len(row) == len(SUMMARY_COLS) - 1:
+        return row[:3] + [""] + row[3:]
+    return (row + [""] * len(SUMMARY_COLS))[:len(SUMMARY_COLS)]
+
+
 class Batch:
     def __init__(self, args):
         self.args = args
@@ -181,6 +209,15 @@ class Batch:
         # pins an old tokenizers and pulls its own torch, so it lives in its own
         # venv while every other step stays on the main one.
         self.asr_py = (args.asr_python or self.py)
+        if args.asr_backend == "qwen":
+            import bailian_key
+            ok, detail = bailian_key.ensure_env("DASHSCOPE_API_KEY")
+            if not ok:
+                raise SystemExit(
+                    f"--asr-backend qwen needs a Bailian credential ({detail}); "
+                    f"run `bl auth login` or export DASHSCOPE_API_KEY")
+            log("A", f"ASR backend qwen-asr (Bailian Qwen ASR flash, "
+                     f"credential profile: {detail})")
         if args.asr_backend == "funasr":
             if not args.asr_python:
                 log("A", "WARN: --asr-backend funasr without --asr-python; using the "
@@ -214,8 +251,7 @@ class Batch:
             with self.summary.open(encoding="utf-8", newline="") as f:
                 for r in csv.reader(f):
                     if r and r[0] and r[0] != SUMMARY_COLS[0]:
-                        # tolerate short rows written by an older version
-                        self._rows[r[0]] = (r + [""] * len(SUMMARY_COLS))[:len(SUMMARY_COLS)]
+                        self._rows[r[0]] = _migrate_row(r)
         except (OSError, csv.Error):
             self._rows = {}
 
@@ -301,7 +337,7 @@ class Batch:
         s = self.run(
             [self.asr_py, str(HERE / self._asr_script()),
              "--video", str(video), "--out-dir", str(run_dir),
-             *self._asr_model_args(),
+             *asr_backend_args(self.args.asr_backend, self.args.asr_model),
              "--language", "zh",
              "--hotwords", self._effective_hotwords(run_dir)], lg, "A")
         # kept for the summary row: the column existed in the header from day
@@ -325,13 +361,6 @@ class Batch:
     def _asr_script(self) -> str:
         """funasr is a different engine, not just a different model size."""
         return "asr_funasr.py" if self.args.asr_backend == "funasr" else "asr_caption.py"
-
-    def _asr_model_args(self) -> list[str]:
-        # paraformer-large has no --model/--device/--compute-type: it is
-        # zh-only and runs on CPU. Passing whisper's flags to it is an error.
-        if self.args.asr_backend == "funasr":
-            return []
-        return ["--model", self.args.asr_model]
 
     def fix_homophones(self, video: Path, run_dir: Path, lg: Path) -> None:
         """Repair domain homophones before anything downstream reads the text.
@@ -469,11 +498,16 @@ def main() -> int:
     ap.add_argument("--root", required=True, type=Path, help="video library root")
     ap.add_argument("--out-root", type=Path, default=Path("runs/batch"))
     ap.add_argument("--asr-model", default="small",
-                    help="faster-whisper size (ignored when --asr-backend=funasr)")
-    ap.add_argument("--asr-backend", default="whisper", choices=["whisper", "funasr"],
+                    help="faster-whisper size (ignored when --asr-backend is "
+                         "funasr or qwen)")
+    ap.add_argument("--asr-backend", default="whisper",
+                    choices=["whisper", "funasr", "qwen"],
                     help="whisper = faster-whisper (GPU, default); funasr = "
                          "Paraformer-large (CPU, better on Mandarin homophones — "
-                         "see asr_funasr.py; needs its own venv, see --asr-python)")
+                         "see asr_funasr.py; needs its own venv, see --asr-python); "
+                         "qwen = Bailian Qwen ASR flash (qwen-audio-3.0-asr-flash, "
+                         "cloud — uploads the extracted audio, resolves the "
+                         "credential from ~/.bailian/config.json)")
     ap.add_argument("--asr-python", default="",
                     help="interpreter for the ASR step only — required with "
                          "--asr-backend funasr, whose torch/funasr do not "

@@ -348,6 +348,22 @@ def test_a_bullet_restated_at_another_timestamp_is_dropped():
     assert "目录" in out[1]
 
 
+def test_a_legacy_seven_field_row_is_shifted_not_padded():
+    """Old rows had 7 fields for an 8-column header: the path sat under notes_s.
+
+    Padding at the end would keep the shift and leave run_dir empty — the very
+    symptom being fixed. The missing value is the ASR timing, column 4.
+    """
+    legacy = ["/v/a.mp4", "6", "done", "12", "23", "45", "/runs/a"]
+    out = batch._migrate_row(legacy)
+    assert len(out) == len(batch.SUMMARY_COLS)
+    assert out[:3] == ["/v/a.mp4", "6", "done"]
+    assert out[3] == ""             # asr_s was never recorded
+    assert out[4:7] == ["12", "23", "45"]
+    assert out[7] == "/runs/a"
+
+
+
 def test_distinct_bullets_on_the_same_topic_survive():
     lines = [
         "- **母函数** 画面：G(x) 定义｜讲解：系数即方案数 [09:11]",
