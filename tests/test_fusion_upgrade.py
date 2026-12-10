@@ -74,12 +74,16 @@ def test_echo_filter() -> None:
         "- **[mm:ss]** 时间戳必须原样保留，不要新编。只输出最终列表，不要解释。",
         "- [mm:ss]",
         "Task: output only the list",
+        # the bullets prompt's own worked example, reproduced as lecture content.
+        # This test used to require it be KEPT, which is why it survived: a
+        # style demo is indistinguishable from a real bullet once generated.
+        # Measured: verbatim in 49/96 组合数学 documents, paraphrased in 62/96.
         "- **可靠性** 画面：三要素｜讲解：合理估计不等于不准确 [01:07]",
         "- **增值税** 画面：可抵扣 vs 计入成本 [04:25]",
     ]
     out = bk._strip_echo(lines)
-    check("echo bullets dropped", len(out) == 2, str(out))
-    check("content bullets kept", "可靠性" in out[0] and "增值税" in out[1])
+    check("echo bullets dropped", len(out) == 1, str(out))
+    check("content bullets kept", "增值税" in out[0])
 
 
 def test_weak_dwell_gate() -> None:

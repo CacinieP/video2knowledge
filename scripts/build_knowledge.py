@@ -97,7 +97,10 @@ def build_interleaved_text(segs: list[dict]) -> str:
     for i, s in enumerate(segs):
         ts = fmt_mmss(s["start"])
         audio = s["text"].strip()
-        vis = (s.get("visual") or "").strip()
+        # the fused prompt is the only place a small text model sees the slide
+        # at all: skeleton rows and decode loops here become "knowledge" in the
+        # summary, so they are filtered at the source, not in the rendered view
+        vis = strip_degenerate_visual(s.get("visual") or "")
         # merge_visual.py semantic-check notes surface as ⚠️ so the model knows
         # this visual attribution is swapped-from-timestamp or uncertain
         warn = f"  | ⚠️{s['note'].strip()}" if s.get("note") else ""
@@ -130,11 +133,102 @@ def _dedup_visual_blocks(blocks: list[dict]) -> list[dict]:
     out = []
     last_fp = ""
     for b in blocks:
-        fp = norm(b.get("text", ""))
+        # shape-filter first: a skeleton-only frame has a fingerprint that
+        # differs from its neighbour, so dedup alone would happily keep it
+        text = strip_degenerate_visual(b.get("text", ""))
+        if not text:
+            continue
+        fp = norm(text)
         if fp and fp != last_fp:
-            out.append(b)
+            out.append({**b, "text": text})
             last_fp = fp
     return out
+
+
+# --- degenerate-OCR guard ----------------------------------------------------
+#
+# A small VLM asked to "transcribe every visible character" will still hand
+# back a document when the frame has almost nothing legible on it: it emits the
+# table skeleton it was shown as a format example, repeats the one glyph it
+# latched onto until the token budget ends, or invents a formula that *looks*
+# like it belongs to the subject ("P² = 81 / (262500 / 99)" on the course title
+# slide of 组合数学). Measured on that course library — 96 episodes, 12.1 h —
+# the prompt's own
+# `| 列 | 列 |` skeleton showed up in 96/96 videos and 5.7% of all OCR lines
+# were pure header/separator rows — i.e. this was not an occasional glitch but
+# the *default* output shape for a blank slide, and it flowed into
+# 画面要点 → cards through every downstream stage that trusts the OCR.
+#
+# These are shape tests, never fact checks: each rule can only delete a line
+# that carries no readable content (a placeholder cell, a separator row, or the
+# 3rd+ copy of a line repeated to the token budget). Real formulas are passed
+# through verbatim or dropped with their frame — they are never "corrected",
+# because a wrong repair on real mathematics is worse than an honest gap.
+_PLACEHOLDER_CELLS = {"列", "列1", "列2", "col", "column", "header", "表头"}
+
+# The OCR prompt is allowed exactly one empty answer. A compliant model still
+# emits it as an *extra line* beside real content ("…G(x)=…\n无文字"), so it is
+# filtered line by line rather than only as a whole-frame value. Left in, it
+# becomes a knowledge bullet about nothing.
+OCR_NO_TEXT = {"无文字", "无文字。", "（无文字）", "(无文字)", "无文本", "none", "n/a"}
+
+
+def _is_no_text(line: str) -> bool:
+    return line.strip().casefold() in OCR_NO_TEXT
+
+
+def _is_table_skeleton(line: str) -> bool:
+    """True for a Markdown row that carries structure but no content:
+    `| --- | --- |`, or a header whose every cell is a placeholder word."""
+    s = line.strip()
+    if not s.startswith("|"):
+        return False
+    cells = [c.strip() for c in s.strip("|").split("|")]
+    real = [c for c in cells if c]
+    if not real:
+        return True
+    if all(re.fullmatch(r":?-{3,}:?", c) for c in real):
+        return True
+    return all(c.lower() in _PLACEHOLDER_CELLS for c in real)
+
+
+def strip_degenerate_visual(text: str) -> str:
+    """Drop OCR output that carries no readable content; '' means "no text".
+
+    Callers treat '' as "this frame has nothing worth reading", which is the
+    honest answer for a blank slide and keeps the junk out of the fused notes,
+    the 画面要点 list and the Anki cards downstream.
+
+    Two rules, both purely structural:
+      * a Markdown row whose cells are all placeholders/separators carries
+        layout but no information, so it is removed;
+      * a run of 3+ identical consecutive lines is a decode loop (observed:
+        "000000" repeated), so the run collapses to one survivor.
+
+    Everything else is returned verbatim, including a formula that may be wrong:
+    this function is not a fact checker, and silently "repairing" real
+    mathematics would be worse than keeping the frame's original text.
+    """
+    lines = [l.rstrip() for l in (text or "").splitlines()]
+    lines = [l for l in lines
+             if l.strip() and not _is_table_skeleton(l) and not _is_no_text(l)]
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        j = i
+        while j < len(lines) and lines[j] == lines[i]:
+            j += 1
+        if j - i >= 3:
+            out.append(lines[i])          # one survivor of the loop
+        else:
+            out.extend(lines[i:j])
+        i = j
+    if not out:
+        return ""
+    # a table that lost every cell it had is still a skeleton
+    if all(set(l.strip()) <= set("|-: ") for l in out):
+        return ""
+    return "\n".join(out)
 
 
 def build_visual_timeline(blocks: list[dict], host: str, model: str | None,
@@ -412,7 +506,16 @@ def _chunk_lines(raw_text: str, max_chars: int) -> list[str]:
 
 _ECHO_RE = re.compile(
     r"时间戳必须|原样保留|不要新编|只输出|不要解释|不要复述|不要编造|输出格式"
-    r"|任务[：:]|^Task:|^\W*\[mm:ss\]\W*$")
+    r"|任务[：:]|^Task:|^\W*\[mm:ss\]\W*$"
+    # Worked-example leak. The `bullets` prompt used to ship a fully-formed
+    # demo bullet — "- **可靠性** 画面：完整/中立/准确三要素｜讲解：合理估计不等于
+    # 不准确 [01:07]" — as a style hint. 49/96 documents in the 组合数学 library
+    # carried the sentence verbatim and 62/96 carried the "**可靠性**" bullet in
+    # some paraphrase, because the model copies the *example*, not the format.
+    # The example is gone from the prompt; the fingerprint stays so a cached
+    # response, a resumed run, or a model that still has it memorised cannot
+    # ship it.
+    r"|合理估计不等于不准确|完整/中立/准确")
 
 
 def _strip_echo(lines: list[str]) -> list[str]:
@@ -663,7 +766,14 @@ def build_analysis(host: str, model: str | None, raw_text: str, source: str,
              "格式改为 `- **<主题词>** <讲解要点> [mm:ss]`\n"
              "- 时间戳取该要点出现的时刻，原样保留\n"
              "- 只输出列表，不要前缀\n"
-             "- 示例：`- **可靠性** 画面：完整/中立/准确三要素｜讲解：合理估计不等于不准确 [01:07]`"),
+             # No worked example here on purpose. The previous version shipped a
+             # fully-formed demo bullet and small models copy the *example*, not
+             # the format: 49/96 组合数学 documents carried the example sentence
+             # verbatim as if the lecturer had said it (62/96 in some
+             # paraphrase, several truncated: "**可靠性** 画面：三").
+             # The format line above already specifies the shape, so an example
+             # only adds a way to poison the output.
+             "- <主题词> 必须是本段材料里真实出现的概念，不要借用示例或通用词"),
             ("qa",
              "任务：基于下面这段视频字幕，设计6到10组中文问答，用于学习测试。\n"
              "严格要求（必须遵守）：\n"

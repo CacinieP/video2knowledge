@@ -55,6 +55,11 @@ DEFAULT_HOTWORDS = (
 _print_lock = threading.Lock()
 _csv_lock = threading.Lock()
 
+# summary.csv columns. The file is a per-video status table, not a log: one row
+# per video, rewritten in place (see Batch.record).
+SUMMARY_COLS = ["video", "dur_min", "status", "asr_s", "vlm_s",
+                "build_s", "notes_s", "run_dir"]
+
 
 def log(tag: str, msg: str) -> None:
     line = f"[{time.strftime('%H:%M:%S')}] [{tag}] {msg}"
@@ -185,23 +190,64 @@ class Batch:
         self.out_root: Path = args.out_root
         self.out_root.mkdir(parents=True, exist_ok=True)
         self.summary = self.out_root / "summary.csv"
+        # Existing rows are loaded so a resumed batch keeps one row per video
+        # instead of appending a second, contradictory one.
+        self._rows: dict[str, list] = {}
+        self._load_rows()
         if not self.summary.exists():
-            with self.summary.open("w", encoding="utf-8", newline="") as f:
-                csv.writer(f).writerow(
-                    ["video", "dur_min", "status", "asr_s", "vlm_s",
-                     "build_s", "notes_s", "run_dir"])
+            self._write_summary()
         self.logf = open(self.out_root / "batch.log", "a", encoding="utf-8")
         self.log_lock = threading.Lock()
         self.course_vocab = self.out_root / "course_hotwords.txt"
         self.done_count = 0
         self.failed_count = 0
+        self._asr_secs: dict[str, float] = {}   # run_dir -> ASR wall time
         self.total = 0
         self.t0 = time.time()
 
+    def _load_rows(self) -> None:
+        """Read an existing summary.csv into `_rows` (video -> row)."""
+        self._rows = {}
+        if not self.summary.exists():
+            return
+        try:
+            with self.summary.open(encoding="utf-8", newline="") as f:
+                for r in csv.reader(f):
+                    if r and r[0] and r[0] != SUMMARY_COLS[0]:
+                        # tolerate short rows written by an older version
+                        self._rows[r[0]] = (r + [""] * len(SUMMARY_COLS))[:len(SUMMARY_COLS)]
+        except (OSError, csv.Error):
+            self._rows = {}
+
+    def _write_summary(self) -> None:
+        """Rewrite summary.csv atomically, preserving row order of first sighting."""
+        tmp = self.summary.with_name(self.summary.name + ".tmp")
+        with tmp.open("w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(SUMMARY_COLS)
+            for r in self._rows.values():
+                w.writerow(r)
+        tmp.replace(self.summary)
+
     def record(self, row: list) -> None:
+        """Upsert one video's status row.
+
+        This used to append blindly, so every retry left another line for the
+        same episode with a contradictory status. Measured on the 组合数学
+        library: 1.1.1 appeared four times as failed/failed/done/done, and the
+        surviving `run_dir` cells pointed at an install path that had since
+        moved. A batch driver's summary is read to answer "how far did it get",
+        which an append-only log cannot answer. N is one row per video, so
+        rewriting the file is cheaper than reasoning about partial updates.
+        """
         with _csv_lock:
-            with self.summary.open("a", encoding="utf-8", newline="") as f:
-                csv.writer(f).writerow(row)
+            if len(row) != len(SUMMARY_COLS):
+                # silent column drift is how the header grew asr_s it never got
+                raise ValueError(
+                    f"summary row has {len(row)} fields, expected "
+                    f"{len(SUMMARY_COLS)}: {row}")
+            self._rows[str(row[0])] = list(row)
+            self._write_summary()
 
     def blog(self, tag: str, msg: str) -> None:
         with self.log_lock:
@@ -258,6 +304,10 @@ class Batch:
              *self._asr_model_args(),
              "--language", "zh",
              "--hotwords", self._effective_hotwords(run_dir)], lg, "A")
+        # kept for the summary row: the column existed in the header from day
+        # one but was never written, so every data row was one field short and
+        # the whole table shifted left (notes_s held a path, run_dir was empty)
+        self._asr_secs[str(run_dir)] = s
         subs = run_dir / "subtitles.json"
         n = len(__import__("json").loads(subs.read_text(encoding="utf-8"))
                 .get("segments", [])) if subs.exists() else 0
@@ -405,8 +455,9 @@ class Batch:
         log("B", f"({self.done_count}/{self.total}) {status}: {video.name} "
                  f"vlm={s[0]:.0f}s build={s[1]:.0f}s notes={s[2]:.0f}s "
                  f"| ETA {eta_h:.1f}h")
-        self.record([str(video), dur, status, *[f"{x:.0f}" for x in s[:3]],
-                     str(run_dir)])
+        self.record([str(video), dur, status,
+                     f"{self._asr_secs.get(str(run_dir), 0.0):.0f}",
+                     *[f"{x:.0f}" for x in s[:3]], str(run_dir)])
 
 
 def main() -> int:

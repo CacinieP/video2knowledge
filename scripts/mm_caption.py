@@ -36,6 +36,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Shared shape filter: the same rule has to hold for OCR written now and for
+# merged.json produced by an older run, so it lives with the knowledge builder
+# rather than in this script.
+from build_knowledge import strip_degenerate_visual  # noqa: E402
+
 PROMPT = (
     "Describe what is visible in this single video frame in concise Chinese "
     "(<=40 chars). Focus on key objects, on-screen text, actions, and any "
@@ -51,11 +57,24 @@ PROMPT = (
 # Anti-pollution: the prompt deliberately avoids listing "title/body/list/table..."
 # as a menu, because small VLMs echo that menu back as content. Instead it states
 # the single goal (verbatim transcription) and the few format rules.
+#
+# The same rule applies to *format examples*: this prompt used to say
+# "表格用 Markdown 格式（| 列 | 列 |）", and the model copied that literal
+# skeleton onto frame after frame — the header appeared in 96/96 videos of the
+# 组合数学 library and 5.7% of all OCR lines were pure `| 列 | 列 |` /
+# `| --- | --- |` rows. A concrete example in the prompt is content to a 1B
+# model, so the table requirement is now stated without one, and the empty case
+# gets an explicit answer ("无文字") instead of an invitation to invent a table.
 PROMPT_OCR = (
     "请逐字转写这张图片画面里所有可见的文字、数字和表格，原样输出，不要做任何总结、"
-    "解释或补充。表格用 Markdown 格式（| 列 | 列 |）保留行列结构，其余按原文换行。"
+    "解释或补充。表格用 Markdown 保留行列结构，其余按原文换行。"
     "只输出转写内容本身，不要复述本指令。"
+    "画面里没有可读文字时，只输出“无文字”三个字。"
 )
+
+# Answers a compliant model may give for a frame with nothing to read live in
+# build_knowledge.OCR_NO_TEXT: the filter there strips them line by line, so a
+# frame that is only a sentinel ends up empty and gets dropped.
 
 
 def http_json(url: str, payload: dict, timeout: int = 420,
@@ -340,12 +359,25 @@ def main() -> int:
 
     captions = []
     dropped = 0
+    blank = 0
     prev_text: str | None = None
     last_t = frames[-1]["t"] if frames else 0.0
     for i, fr in enumerate(frames):
         t0 = time.time()
         text = caption_frame(args.host, args.model, Path(fr["file"]), prompt, args.prompt_ocr)
         elapsed = time.time() - t0
+        if ocr_gate:
+            # A blank slide still yields a document: the prompt's table skeleton,
+            # a repeated glyph run, or a formula-shaped invention. Drop the frame
+            # here (the producer) so no downstream stage has to guess whether an
+            # OCR line is real. prev_text is deliberately not updated: a blank
+            # frame must not become the baseline the next slide is compared to.
+            text = strip_degenerate_visual(text)
+            if not text:
+                blank += 1
+                print(f"[mm] {i+1}/{len(frames)} @ {fr['t']:.1f}s: no readable "
+                      f"text — dropped (blank slide)", file=sys.stderr)
+                continue
         if ocr_gate and prev_text is not None and \
                 not ocr_texts_differ(prev_text, text, args.ocr_dedup_threshold):
             dropped += 1
@@ -409,6 +441,8 @@ def main() -> int:
             else last_t + args.interval
     if dropped:
         print(f"[mm] OCR gate dropped {dropped} near-duplicate frame(s)", file=sys.stderr)
+    if blank:
+        print(f"[mm] dropped {blank} frame(s) with no readable text", file=sys.stderr)
 
     (args.out_dir / "captions.srt").write_text(to_srt(captions), encoding="utf-8")
     (args.out_dir / "captions.json").write_text(

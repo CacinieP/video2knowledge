@@ -93,20 +93,41 @@ def test_default_stays_verbatim():
 # --------------------------------------------------------------------------
 
 def test_prompt_prioritises_teaching_content():
+    """It must still ask for what is on screen — just not for one subject."""
     p = bn.DESC_PROMPT
-    assert "乐谱" in p or "板书" in p
-    assert "屏幕文字" in p
+    assert "屏幕画面" in p
+    assert "式子" in p or "板书" in p
+
+
+def test_prompt_names_no_subject():
+    """This prompt was written for a piano course and shipped to every subject.
+
+    Measured on the 组合数学 library (a mathematics course): "乐谱" — a piano
+    noun — appeared in **all 96** notes, including slides about generating
+    functions. A subject noun in here re-primes the VLM for every course that is
+    not the one it was written for, so the honest requirement is the
+    subject-neutral one.
+    """
+    for word in ("乐谱", "音名", "和弦", "拍号", "钢琴", "弹琴"):
+        assert word not in bn.DESC_PROMPT, f"'{word}' would re-prime every subject"
+
+
+def test_prompt_is_not_a_numbered_menu():
+    """A priority list is the shape a small VLM copies back as the answer.
+
+    It was: the prompt's own menu text was the 画面 line in 68/96 notes.
+    """
+    assert "1)" not in bn.DESC_PROMPT
+    assert "2)" not in bn.DESC_PROMPT
 
 
 def test_prompt_forbids_describing_people():
-    """The failure it exists to prevent, quoted verbatim in the prompt."""
     assert "不要描述人物动作" in bn.DESC_PROMPT
-    assert "女士弹琴" in bn.DESC_PROMPT, "names the bad output it is fixing"
 
 
 def test_prompt_has_a_fallback_for_boring_frames():
     """A frame with nothing readable still needs an answer, not a blank."""
-    assert "没有可读教学信息" in bn.DESC_PROMPT or "无字幕" in bn.DESC_PROMPT
+    assert "没有可读信息" in bn.DESC_PROMPT
 
 
 def test_prompt_still_forbids_reasoning_leak():

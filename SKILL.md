@@ -93,7 +93,15 @@ passing them explicitly. Do not substitute `:latest`: on this family it is the
   frames plus English narration notes; use bilingual captions only if acceptable.
   Do not silently monkeypatch prompts to promise unsupported language behavior.
   Preserve formula/table evidence as original frames and OCR, since the minimal
-  HTML renderer is not a mathematical typesetter.
+  HTML renderer is not a mathematical typesetter. Treat the OCR text as an aid,
+  not as ground truth: a 1B VLM asked to transcribe a near-blank frame invents
+  plausible-looking formulas (measured: a course title slide transcribed as
+  "P² = 81 / (262500 / 99)"). The pipeline removes layout noise it can prove —
+  placeholder tables, decode loops, the empty-answer sentinel — and a frame left
+  with nothing is dropped, so a note legitimately may have no 画面 line and a
+  画面要点 section may be short or absent. It does not "repair" a wrong formula;
+  when the numbers matter, the frame image in the note is the evidence.
+  Do not claim OCR-verified formulas on the strength of the pipeline alone.
 - Add Anki only from usable, source-grounded questions. Read
   [outputs.md](references/outputs.md) for `--source-id`, file mapping and migration.
 - For a Mandarin narrated COURSE LIBRARY with visual content, use

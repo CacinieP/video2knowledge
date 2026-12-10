@@ -1,0 +1,295 @@
+"""Prompt text must never come back as content, and a blank slide must not ship.
+
+Every defect below was measured on the 组合数学 (Tsinghua) library this skill
+converted — 96 episodes, 12.1 h — not inferred from reading the code, and each
+one had already reached the deliverable (notes.md / knowledge.md / cards.csv).
+
+1. `| 列 | 列 |`. mm_caption's OCR prompt used that literal skeleton as its
+   table example. It appeared in 96/96 videos, and 5.7% of all OCR lines were
+   pure header/separator rows: the model was transcribing the prompt.
+2. The 画面 prompt was written for a piano course ("按优先级：1) 乐谱/板书…
+   音名、和弦、拍号") and shipped as the default for every subject. Its own
+   menu text was the 画面 line in 68/96 notes, and "乐谱" — a piano noun —
+   appeared in all 96 notes of a mathematics course.
+3. A worked example in the bullets prompt ("**可靠性** … 合理估计不等于不准确
+   [01:07]") was reproduced as real lecture content: verbatim in 49/96
+   documents, in some paraphrase in 62/96.
+4. "小标题：" survived _strip_line_label, so 790 node headings shipped as
+   "## [01:29] 小标题：母函数定义与概念".
+
+The rule these tests protect: prompt text is instruction, never content. An
+empty field is an honest gap; a fabricated one propagates into notes, cards and
+answers where nobody can tell it apart from what the lecturer said.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+
+import batch_run as batch  # noqa: E402
+import build_knowledge as bk  # noqa: E402
+import build_notes as bn  # noqa: E402
+import mm_caption as mm  # noqa: E402
+
+
+# --------------------------------------------------------------------------
+# 1. the table skeleton is not content
+# --------------------------------------------------------------------------
+
+# verbatim from the run: frame 7 of 3.1.1, where the header row is the prompt's
+# own example and only the two content rows came from the slide
+FRAME_WITH_SKELETON = "| 列 | 列 |\n| --- | --- |\n| 左 | 1 |\n| 右 | 1 |"
+
+# verbatim: a frame whose entire OCR was the skeleton
+FRAME_SKELETON_ONLY = "| 列 | 列 |\n| --- | --- |\n"
+
+
+def test_skeleton_rows_are_dropped_but_real_rows_survive():
+    out = bk.strip_degenerate_visual(FRAME_WITH_SKELETON)
+    assert "列" not in out
+    assert "---" not in out
+    assert out == "| 左 | 1 |\n| 右 | 1 |"
+
+
+def test_a_frame_that_was_only_a_skeleton_becomes_empty():
+    assert bk.strip_degenerate_visual(FRAME_SKELETON_ONLY) == ""
+
+
+def test_decode_loop_collapses_to_one_line():
+    # verbatim from the run: the same glyph repeated to the token budget
+    loop = "天\n000000\n000000\n000000\n000000"
+    assert bk.strip_degenerate_visual(loop) == "天\n000000"
+
+
+def test_a_repeated_table_row_is_not_a_decode_loop():
+    """Two identical rows can be real (two equal cells); three is a loop."""
+    table = "| 是 | 是 |\n| 是 | 是 |"
+    assert bk.strip_degenerate_visual(table) == table
+
+
+def test_real_formulas_pass_through_untouched():
+    ocr = ("• G(x)=x²+2x³+3x⁴+4x⁵+5x⁶+6x⁷\n"
+           "| 列 | 列 |\n"
+           "| --- | --- |\n"
+           "| 6 | 5 |")
+    out = bk.strip_degenerate_visual(ocr)
+    assert "G(x)=x²+2x³+3x⁴+4x⁵+5x⁶+6x⁷" in out
+    assert "| 6 | 5 |" in out
+
+
+def test_hallucinated_maths_is_kept_not_silently_repaired():
+    """Honest limitation, pinned as a test.
+
+    The title slide of 3.1.1 (a course logo, no formula anywhere) OCR'd as
+    "P² = 81 / (262500 / 99)". That is a hallucination and this filter does not
+    detect it — shape tests cannot. Pretending otherwise would make the next
+    reader trust the OCR layer further than the evidence supports. What the
+    filter guarantees is narrower: it removes layout noise. The remedy for
+    invented glyphs is the prompt plus the frame image kept in the note.
+    """
+    invented = "P² = 81 / (262500 / 99)\n(8 - 3) = 3.36"
+    assert bk.strip_degenerate_visual(invented) == invented
+
+
+def test_fusion_input_is_filtered_before_the_llm_sees_it():
+    """The fused prompt is where skeleton rows used to become 'knowledge'."""
+    segs = [{"start": 0.0, "end": 5.0, "text": "我们来看母函数。",
+             "visual": FRAME_SKELETON_ONLY}]
+    text = bk.build_interleaved_text(segs)
+    assert "| 列 | 列 |" not in text
+    assert "🖼️" not in text          # nothing to show, so no visual block
+    assert "我们来看母函数。" in text
+
+
+def test_ocr_prompt_no_longer_contains_its_own_skeleton():
+    """Regression: the example was the leak."""
+    assert "| 列 | 列 |" not in mm.PROMPT_OCR
+    assert "| ---" not in mm.PROMPT_OCR
+
+
+def test_ocr_prompt_offers_an_honest_answer_for_a_blank_frame():
+    """Without an allowed empty answer the model invents a table instead."""
+    assert "无文字" in mm.PROMPT_OCR
+    assert "无文字" in bk.OCR_NO_TEXT
+
+
+def test_the_empty_answer_is_stripped_even_beside_real_content():
+    """Observed in the A/B rerun: the sentinel arrives as an extra *line*.
+
+    The model returned "G(x)=…\\n无文字" — a compliant empty answer glued under
+    real content. A whole-string check misses it; a line-wise check does not.
+    """
+    mixed = "G(x)=x²+2x³\n无文字\n| |\n| --- | --- |"
+    assert bk.strip_degenerate_visual(mixed) == "G(x)=x²+2x³"
+
+
+def test_a_frame_that_says_only_the_sentinel_is_blank():
+    assert bk.strip_degenerate_visual("无文字\n无文字") == ""
+
+
+# --------------------------------------------------------------------------
+# 2. the frame-description prompt is for any subject, not for piano
+# --------------------------------------------------------------------------
+
+# the prompt as shipped before this fix, kept so the guard is tested against
+# the text that actually leaked rather than against a paraphrase
+OLD_DESC_PROMPT = (
+    "请用中文描述这一帧中**可用于学习的教学信息**（不超过40字），按优先级：\n"
+    "1) 乐谱/板书/公式/图表上的具体内容（如音名、和弦、拍号、标注）；\n"
+    "2) 屏幕文字、字幕、界面上的教学提示；\n"
+    "3) 演示的器材或操作步骤。\n"
+    "**不要描述人物动作或外观**（如“女士弹琴”“手势讲解”“老师微笑”）——"
+    "这些对复习没有帮助。画面里没有可读教学信息时，"
+    "就写画面主题（如“钢琴演奏画面，无字幕”）。"
+    "只输出描述本身，不要推理过程，不要英文。"
+)
+
+# verbatim: the menu text that became the 画面 line in 68/96 notes
+LEAKED_DESC = ("乐谱/板书/公式/图表上的具体内容；屏幕文字、字幕、界面上的教学提示；"
+               "演示的器材或操作步骤。")
+
+
+def test_the_leaked_description_is_recognisably_an_echo():
+    assert bn.echoes_prompt(LEAKED_DESC, OLD_DESC_PROMPT)
+
+
+def test_the_shipped_prompt_carries_no_domain_vocabulary():
+    for word in ("乐谱", "音名", "和弦", "拍号", "钢琴", "弹琴"):
+        assert word not in bn.DESC_PROMPT, f"{word} would re-prime every subject"
+
+
+def test_the_shipped_prompt_is_not_a_numbered_menu():
+    """A numbered priority list is the shape a small VLM copies back."""
+    assert "1)" not in bn.DESC_PROMPT
+    assert "2)" not in bn.DESC_PROMPT
+
+
+def test_numbered_content_does_not_trip_the_guard():
+    real = "三步法：1) 定义母函数 2) 求系数 3) 求 n 点方案数"
+    assert not bn.echoes_prompt(real, bn.DESC_PROMPT)
+
+
+def test_clean_desc_drops_anything_lifted_from_the_live_prompt():
+    """Guarding against the *live* prompt is what survives the next rewording."""
+    sentence = "只写画面里真实存在的内容，取最核心的一条"
+    assert sentence in bn.DESC_PROMPT
+    assert bn.clean_desc("画面：" + sentence) == ""
+
+
+def test_clean_desc_keeps_a_real_description():
+    desc = "板书给出 G(x)=x+x²+…+x⁶，标出 6 点的方案数"
+    assert bn.clean_desc("画面：" + desc) == desc
+
+
+def test_clean_desc_strips_the_label_but_not_the_content():
+    assert bn.clean_desc("画面：骰子投掷例子") == "骰子投掷例子"
+    assert bn.clean_desc("  ") == ""
+
+
+# --------------------------------------------------------------------------
+# 3. '小标题：' / '标题：' are field labels, not headings
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("raw,expected", [
+    ("小标题：母函数定义与概念", "母函数定义与概念"),
+    ("大标题：容斥原理", "容斥原理"),
+    ("标题：幻方", "幻方"),
+    ("第一行：视谱能力训练", "视谱能力训练"),
+    ("第二行：注意收敛性", "注意收敛性"),
+    ("Line 1: Sight-reading drills", "Sight-reading drills"),
+    ("Heading: Group action", "Group action"),
+])
+def test_field_labels_are_stripped_from_section_titles(raw, expected):
+    assert bn._strip_line_label(raw) == expected
+
+
+@pytest.mark.parametrize("raw", [
+    "母函数：定义与用途",        # a colon inside a real title is content
+    "Polya 定理",               # no label at all
+    "容斥原理",
+])
+def test_real_titles_are_left_alone(raw):
+    assert bn._strip_line_label(raw) == raw
+
+
+
+# --------------------------------------------------------------------------
+# 4. the worked example no longer reaches the document
+# --------------------------------------------------------------------------
+
+LEAKED_BULLET = ("- **可靠性** 画面：完整/中立/准确三要素｜"
+                 "讲解：合理估计不等于不准确 [01:07]")
+TRUNCATED_LEAK = "- **可靠性** 完整/中立/准确三要素｜合理估计不等于不准确 [01:07]"
+
+
+def test_the_leaked_example_bullet_is_dropped():
+    assert bk._strip_echo([LEAKED_BULLET, TRUNCATED_LEAK]) == []
+
+
+def test_a_real_bullet_is_not_dropped():
+    real = "- **母函数** 画面：G(x)=(x+…+x⁶)ᵐ｜讲解：系数决定方案数 [09:11]"
+    assert bk._strip_echo([real]) == [real]
+
+
+# --------------------------------------------------------------------------
+# 5. summary.csv is a table, not a log
+# --------------------------------------------------------------------------
+
+def _batch_with(tmp_path: Path) -> batch.Batch:
+    """A Batch with only the summary machinery wired up — no models, no media."""
+    b = object.__new__(batch.Batch)
+    b.summary = tmp_path / "summary.csv"
+    b._rows = {}
+    b._asr_secs = {}
+    if not b.summary.exists():
+        b._write_summary()
+    return b
+
+
+def _row(video: str, status: str, run_dir: str = "/runs/a") -> list:
+    return [video, "6", status, "63", "0", "23", "0", run_dir]
+
+
+def test_a_retried_video_keeps_one_row(tmp_path):
+    """Measured: 1.1.1 appeared four times as failed/failed/done/done."""
+    b = _batch_with(tmp_path)
+    for status in ("failed", "failed", "done", "done"):
+        b.record(_row("/v/1.1.1.mp4", status))
+    lines = [l for l in b.summary.read_text(encoding="utf-8").splitlines() if l]
+    assert len(lines) == 2                      # header + one row
+    assert lines[-1].split(",")[2] == "done"    # the latest status wins
+
+
+def test_the_row_matches_the_header_width(tmp_path):
+    """The header advertised asr_s that no row ever wrote, so every column
+    after it shifted left (notes_s held a path, run_dir was empty)."""
+    b = _batch_with(tmp_path)
+    b.record(_row("/v/a.mp4", "done"))
+    header, row = [l for l in b.summary.read_text(encoding="utf-8").splitlines() if l]
+    assert len(row.split(",")) == len(header.split(","))
+    assert row.split(",")[-1] == "/runs/a"      # run_dir lands in run_dir
+
+
+def test_a_short_row_is_refused(tmp_path):
+    b = _batch_with(tmp_path)
+    with pytest.raises(ValueError):
+        b.record(["/v/a.mp4", "6", "done"])
+
+
+def test_existing_rows_are_preserved_on_load(tmp_path):
+    p = tmp_path / "summary.csv"
+    p.write_text("video,dur_min,status,asr_s,vlm_s,build_s,notes_s,run_dir\n"
+                 "/v/old.mp4,6,done,1,2,3,4,/runs/old\n", encoding="utf-8")
+    b = object.__new__(batch.Batch)
+    b.summary = p
+    b._rows = {}
+    b._asr_secs = {}
+    b._load_rows()                              # what __init__ does on a rerun
+    b.record(_row("/v/new.mp4", "done"))        # must not clobber history
+    text = p.read_text(encoding="utf-8")
+    assert "/v/old.mp4" in text and "/v/new.mp4" in text
+
