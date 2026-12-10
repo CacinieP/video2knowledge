@@ -194,6 +194,13 @@ def _is_no_text(line: str) -> bool:
     return line.strip().casefold() in OCR_NO_TEXT
 
 
+# The empty-answer sentinel also arrives *inline*, glued to real content:
+# "绕对称轴翻转。 1 2 3 P4 = (1 2 3 2) 无文字 J 2 3 无文字". None of those characters
+# are slide content (the word only exists because we told the model to say it),
+# so it is removed wherever it appears, brackets included.
+_NO_TEXT_INLINE = re.compile(r"[（(]?\s*无文字\s*[)）]?")
+
+
 def _is_table_skeleton(line: str) -> bool:
     """True for a Markdown row that carries structure but no content:
     `| --- | --- |`, or a header whose every cell is a placeholder word."""
@@ -234,6 +241,7 @@ def strip_degenerate_visual(text: str) -> str:
     mathematics would be worse than keeping the frame's original text.
     """
     lines = [l.rstrip() for l in (text or "").splitlines()]
+    lines = [_NO_TEXT_INLINE.sub(" ", l).strip() for l in lines]
     lines = [l for l in lines
              if l.strip() and not _is_table_skeleton(l) and not _is_no_text(l)]
     out: list[str] = []

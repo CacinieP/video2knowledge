@@ -127,6 +127,18 @@ def test_the_empty_answer_is_stripped_even_beside_real_content():
     assert bk.strip_degenerate_visual(mixed) == "G(x)=x²+2x³"
 
 
+def test_the_empty_answer_is_also_stripped_inline():
+    """And it arrives glued *inside* a line, from the appeal re-read.
+
+    Verbatim from the rebuild: "绕对称轴翻转。 1 2 3 P4 = (1 2 3 2) 无文字 J 2 3 无文字".
+    The word only exists because the prompt asks the model to emit it when a
+    frame has no text, so it can be removed wherever it appears.
+    """
+    line = "绕对称轴翻转。 1 2 3 P4 = (1 2 3 2) 无文字 J 2 3 无文字"
+    assert bk.strip_degenerate_visual(line) == "绕对称轴翻转。 1 2 3 P4 = (1 2 3 2) J 2 3"
+    assert bk.strip_degenerate_visual("（无文字）") == ""
+
+
 def test_a_frame_that_says_only_the_sentinel_is_blank():
     assert bk.strip_degenerate_visual("无文字\n无文字") == ""
 
