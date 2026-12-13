@@ -90,6 +90,21 @@ def test_an_unknown_spec_key_is_refused(tmp_path, monkeypatch):
         _run(monkeypatch, tmp_path, ["--spec", str(spec)])
 
 
+def test_a_tool_warning_in_the_document_or_a_card_fails(tmp_path, monkeypatch):
+    """merge_visual's note leaked into a shipped card:
+
+    "求解时需要注意什么？ → 需确保讲述与画面词面重叠极低，画面归属可能错位。"
+    """
+    _episode(tmp_path, "chap/1_1_ep", knowledge=(
+        "## 要点速览\n- 一条要点\n\n需确保讲述与画面词面重叠极低。\n"))
+    assert _run(monkeypatch, tmp_path) == 1
+
+    _episode(tmp_path / "b", "chap/1_2_ep")
+    (tmp_path / "b/chap/1_2_ep/cards.csv").write_text(
+        "question,answer\n要注意什么？,画面归属可能错位。\n", encoding="utf-8")
+    assert _run(monkeypatch, tmp_path / "b") == 1
+
+
 def test_an_empty_corpus_is_not_a_pass(tmp_path, monkeypatch, capsys):
     """0 episodes means the checks never ran; green here would be a lie."""
     assert _run(monkeypatch, tmp_path) == 1
