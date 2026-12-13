@@ -74,6 +74,22 @@ Use the main venv for correction/build/export afterwards. FunASR uses its own
 venv and Mandarin/CPU engine; do not pass Whisper `--model`, `--device` or
 `--compute-type` flags to it. For library jobs, see [batch-resume.md](batch-resume.md).
 
+## Cloud alternative: Bailian Qwen ASR flash (Token Plan)
+
+When the user picks cloud ASR, the installed default here is the `qwen-asr`
+backend (model `qwen-audio-3.0-asr-flash`), which writes the same
+`subtitles.{srt,vtt,json}`:
+
+```bash
+SKILL_ROOT="/absolute/path/to/video2knowledge"
+bash "$SKILL_ROOT/scripts/asr_qwen_tokenplan.sh" --video "$VIDEO" \
+  --out-dir "$OUT" --language zh --hotwords "背谱,视谱,音阶"
+```
+
+It uploads the extracted 16 kHz audio only; see
+[qwen-asr.md](qwen-asr.md) for limits, credentials and the recorded plan-key
+status. Do not run it for a local-only request.
+
 ## Cards or additional formats
 
 Only when requested, generate `cards.csv` with `build_knowledge.py --format csv`

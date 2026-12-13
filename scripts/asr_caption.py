@@ -2,7 +2,7 @@
 """asr_caption.py — PATH 2 core: timestamped ASR transcription, emitting
 SRT/VTT/JSON subtitles.
 
-Three interchangeable backends, all writing the same subtitles.{srt,vtt,json}
+Four interchangeable backends, all writing the same subtitles.{srt,vtt,json}
 schema consumed by build_knowledge.py and batch_run.py:
 
   • faster-whisper (default) — local, CTranslate2 Whisper. Best general-purpose.
@@ -12,6 +12,11 @@ schema consumed by build_knowledge.py and batch_run.py:
                               OpenAI-compatible chat endpoint; audio-only
                               chunks cut on silence, chunk bounds used as the
                               segment timestamps.
+  • qwen-asr                — cloud, Bailian / Qwen sync ASR flash
+                              (default model qwen-audio-3.0-asr-flash), i.e. the
+                              Token Plan's ASR model. Word-level timestamps;
+                              long audio is cut on silence and each chunk's
+                              word times are offset back onto the timeline.
 
 funasr is deliberately NOT a backend here. It is a different engine, not a
 different model size: it pins an old tokenizers and pulls its own torch, so it
@@ -38,6 +43,11 @@ Usage:
     # cloud via MiMo — no timestamps from the gateway, so chunks are cut on silence
     python3 asr_caption.py --video in.mp4 --out-dir out --backend mimo-asr \
         --api-key-env MIMO_API_KEY --chunk-seconds 30 --concurrency 4
+    # cloud via Bailian / Qwen sync ASR flash (Token Plan ASR model)
+    DASHSCOPE_API_KEY=… python3 asr_caption.py --video in.mp4 --out-dir out \
+        --backend qwen-asr --language zh
+    # token-plan convenience wrapper (resolves the Bailian credential):
+    bash scripts/asr_qwen_tokenplan.sh --video in.mp4 --out-dir out --language zh
 
 Outputs (in --out-dir):
     subtitles.srt   # timestamped subtitles
@@ -104,6 +114,14 @@ MODEL_WARN = {"large", "large-v1", "large-v2", "large-v3", "medium"}
 
 MIMO_DEFAULT_BASE = "https://token-plan-cn.xiaomimimo.com/v1"
 MIMO_DEFAULT_MODEL = "mimo-v2.5-asr"
+
+# Bailian / Qwen sync ASR flash — the Token Plan ASR model. `scripts/asr_qwen.py`
+# owns the wire protocol; this file owns chunking and the canonical segments.
+# The plan host is the default so a mistaken key fails closed (401) instead of
+# billing the pay-as-you-go workspace account.
+QWEN_DEFAULT_BASE = "https://token-plan.cn-beijing.maas.aliyuncs.com"
+QWEN_DEFAULT_MODEL = "qwen-audio-3.0-asr-flash"
+QWEN_DEFAULT_KEY_ENV = "DASHSCOPE_API_KEY"
 
 
 def extract_wav(video: Path, out_dir: Path) -> Path:
@@ -481,12 +499,150 @@ def _run_mimo_asr(args, wav: Path):
     return segs, meta
 
 
+def _run_qwen_asr(args, wav: Path):
+    """Bailian / Qwen sync ASR flash (default qwen-audio-3.0-asr-flash).
+
+    This is the Qwen Token Plan ASR model. Unlike `mimo-asr` it returns
+    WORD-level millisecond timings, so the segments are real subtitle cues, not
+    chunk boundaries. Each request carries at most one chunk (~170 s / 7 MB
+    cap); chunk boundaries snap to silence and every chunk's word times are
+    offset back onto the original timeline by `asr_qwen.words_to_segments`.
+
+    The key is read from the environment variable named by --api-key-env; the
+    `qwen-asr` default is DASHSCOPE_API_KEY (Bailian), not OPENAI_API_KEY.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    import asr_qwen
+
+    api_key_env = args.api_key_env or QWEN_DEFAULT_KEY_ENV
+    if api_key_env == "OPENAI_API_KEY" and not os.environ.get("OPENAI_API_KEY") \
+            and os.environ.get(QWEN_DEFAULT_KEY_ENV):
+        # The parser-wide default is OPENAI_API_KEY for historical reasons; on a
+        # Bailian-only machine that must not turn into "no key" for this backend.
+        api_key_env = QWEN_DEFAULT_KEY_ENV
+    api_key = os.environ.get(api_key_env, "")
+    if not api_key:
+        raise RuntimeError(
+            f"qwen-asr backend needs env var '{api_key_env}' set with your "
+            f"Bailian API key. export {api_key_env}=... before running, or use "
+            f"scripts/asr_qwen_tokenplan.sh which resolves it from "
+            f"~/.bailian/config.json.")
+    api_base = (args.api_base or os.environ.get("ASR_API_BASE")
+                or QWEN_DEFAULT_BASE).rstrip("/")
+    model = args.api_model or os.environ.get("ASR_API_MODEL") or QWEN_DEFAULT_MODEL
+    chunk_sec = min(float(args.chunk_seconds or 30.0),
+                    asr_qwen.MAX_SECONDS_PER_REQUEST)
+    conc = max(1, args.concurrency or 4)
+    context = None
+    hot = load_hotwords(args.hotwords)
+    if hot:
+        context = hot.replace("、", " ")[:400]
+
+    total = _ffprobe_duration(wav)
+    if total <= asr_qwen.MAX_SECONDS_PER_REQUEST:
+        spans = [(0.0, total)]
+    else:
+        spans = _chunk_bounds(wav, chunk_sec)
+    print(f"[asr][qwen-asr] model={model} base={api_base}", file=sys.stderr)
+    print(f"[asr][qwen-asr] {len(spans)} chunk(s) (audio {total / 60:.1f} min, "
+          f"concurrency {conc})", file=sys.stderr)
+
+    tmp = wav.parent / f"_qwen_chunks_{wav.stem}"
+    tmp.mkdir(exist_ok=True)
+    # Same resume contract as mimo-asr: finished chunks survive in seg_*.json so
+    # a rerun after one failed chunk pays only for the ones still missing. The
+    # fingerprint guard prevents reusing segments produced on different
+    # boundaries, model or language.
+    fingerprint = {"spans": [list(s) for s in spans], "model": model,
+                   "language": args.language, "context": context}
+    fp_file = tmp / "fingerprint.json"
+    try:
+        if fp_file.is_file():
+            try:
+                if json.loads(fp_file.read_text(encoding="utf-8")) != fingerprint:
+                    for f in tmp.glob("seg_*.json"):
+                        f.unlink()
+            except Exception:
+                pass
+        fp_file.write_text(json.dumps(fingerprint, ensure_ascii=False),
+                           encoding="utf-8")
+
+        def one(idx: int):
+            start, end = spans[idx]
+            cache = tmp / f"seg_{idx:04d}.json"
+            if cache.is_file():
+                try:
+                    return idx, json.loads(cache.read_text(encoding="utf-8"))
+                except Exception:
+                    pass
+            cpath = tmp / f"chunk_{idx:04d}.wav"
+            _extract_span(wav, start, end - start, cpath)
+            try:
+                payload = asr_qwen.transcribe_chunk(
+                    cpath, api_base=api_base, api_key=api_key, model=model,
+                    language=args.language, context=context)
+            except RuntimeError as e:
+                # A 400 on ONE span is the API saying "nothing transcribable in
+                # this audio" — measured on 爆笑花絮: 5 of 6 chunks transcribed,
+                # the closing laughter/music chunk 400'd, and that single
+                # rejection killed an episode whose other five chunks were
+                # already transcribed and cached. One silent span must not
+                # discard the speech around it; all-None is still a hard error.
+                if "HTTP 400" not in str(e):
+                    raise
+                print(f"[asr][qwen-asr] chunk {idx} ({start:.0f}-{end:.0f}s) "
+                      f"rejected by the API (HTTP 400) — treated as silence",
+                      file=sys.stderr)
+                return idx, None
+            finally:
+                cpath.unlink(missing_ok=True)
+            segs = asr_qwen.parse_response(payload, offset=start)
+            cache.write_text(json.dumps(segs, ensure_ascii=False),
+                             encoding="utf-8")
+            return idx, segs
+
+        out: list[dict] = []
+        done = 0
+        rejected: list[int] = []
+        with ThreadPoolExecutor(max_workers=conc) as ex:
+            for idx, segs in ex.map(one, range(len(spans))):
+                if segs is None:
+                    rejected.append(idx)
+                    continue
+                out.extend(segs)
+                done += 1
+                if len(spans) > 8 and done % 10 == 0:
+                    print(f"[asr][qwen-asr] {done}/{len(spans)} chunks",
+                          file=sys.stderr)
+        if rejected and len(rejected) == len(spans):
+            raise RuntimeError(
+                f"qwen-asr rejected every chunk ({len(spans)}) with HTTP 400 — "
+                f"the audio has nothing transcribable, or the request shape is "
+                f"wrong for this endpoint/model")
+        if rejected:
+            print(f"[asr][qwen-asr] {len(rejected)}/{len(spans)} chunk(s) had no "
+                  f"transcribable audio {rejected}; kept the rest", file=sys.stderr)
+        shutil.rmtree(tmp, ignore_errors=True)  # success: drop the chunk cache
+    finally:
+        try:
+            tmp.rmdir()
+        except OSError:
+            pass
+
+    out.sort(key=lambda s: (s["start"], s["end"]))
+    meta = {"language": args.language or "zh", "language_probability": 1.0,
+            "duration": round(total, 2)}
+    return out, meta
+
+
 # Dispatch table — defined after the runners so every value is a real callable.
 # funasr is absent on purpose; see the module docstring.
 BACKENDS: dict[str, Callable] = {
     "faster-whisper": _run_faster_whisper,
     "openai-api": _run_openai_api,
     "mimo-asr": _run_mimo_asr,
+    "qwen-asr": _run_qwen_asr,
 }
 
 
@@ -538,15 +694,18 @@ def _build_parser() -> argparse.ArgumentParser:
     ap = _SecretSafeParser(
         allow_abbrev=False,
         description="ASR → timestamped subtitles. Backends: faster-whisper "
-                    "(default) / openai-api / mimo-asr. For FunASR use "
+                    "(default) / openai-api / mimo-asr / qwen-asr (Bailian "
+                    "Qwen ASR flash). For FunASR use "
                     "asr_funasr.py (batch_run.py --asr-backend funasr).")
     ap.add_argument("--video", required=True, type=Path)
     ap.add_argument("--out-dir", required=True, type=Path)
     ap.add_argument("--backend", choices=sorted(BACKENDS.keys()),
                     default=DEFAULT_BACKEND,
                     help=f"ASR engine. 'faster-whisper' is local and the default; "
-                         f"'openai-api' and 'mimo-asr' upload the audio to a third "
-                         f"party. funasr is NOT here — use asr_funasr.py.")
+                         f"'openai-api', 'mimo-asr' and 'qwen-asr' upload the audio to "
+                         f"a third party. qwen-asr is Bailian's Qwen ASR flash "
+                         f"(token-plan default model {QWEN_DEFAULT_MODEL}). "
+                         f"funasr is NOT here — use asr_funasr.py.")
     ap.add_argument("--model", default=DEFAULT_MODEL,
                     help=f"whisper model size: tiny/base/small/medium/large-v3 "
                          f"(default {DEFAULT_MODEL}, from hardware profile). "
@@ -570,14 +729,17 @@ def _build_parser() -> argparse.ArgumentParser:
                          "formulas, product ids")
     # --- cloud backends -----------------------------------------------------
     ap.add_argument("--api-base", default=os.environ.get("ASR_API_BASE") or None,
-                    help="openai-api / mimo-asr only: endpoint base URL, e.g. "
+                    help="cloud backends: endpoint base URL, e.g. "
                          "https://dashscope.aliyuncs.com/compatible-mode/v1. Any "
-                         "OpenAI-compatible URL works (default $ASR_API_BASE; "
-                         "mimo-asr falls back to its own default)")
+                         "OpenAI-compatible URL works for openai-api; qwen-asr "
+                         "takes the Bailian root (https://dashscope.aliyuncs.com) "
+                         "(default $ASR_API_BASE; cloud backends fall back to "
+                         "their own default)")
     ap.add_argument("--api-model", default=os.environ.get("ASR_API_MODEL") or None,
-                    help="openai-api / mimo-asr only: model id at the endpoint, "
-                         "e.g. qwen3-asr-flash / whisper-1 (default $ASR_API_MODEL). "
-                         "Required for openai-api")
+                    help="cloud backends: model id at the endpoint, "
+                         "e.g. qwen3-asr-flash / whisper-1 "
+                         f"(qwen-asr default {QWEN_DEFAULT_MODEL}; "
+                         "default $ASR_API_MODEL). Required for openai-api")
     ap.add_argument("--api-key-env",
                     default=os.environ.get("ASR_API_KEY_ENV") or "OPENAI_API_KEY",
                     help="cloud backends only: the NAME of the environment variable "
@@ -587,12 +749,12 @@ def _build_parser() -> argparse.ArgumentParser:
                          f"$ASR_API_KEY_ENV overrides")
     ap.add_argument("--chunk-seconds", type=float,
                     default=float(os.environ.get("V2K_ASR_CHUNK_SEC", "30")),
-                    help="mimo-asr only: max chunk length in seconds; boundaries snap "
-                         "to silence so words are not cut mid-sentence "
+                    help="mimo-asr / qwen-asr: max chunk length in seconds; boundaries "
+                         "snap to silence so words are not cut mid-sentence "
                          "(default 30, $V2K_ASR_CHUNK_SEC)")
     ap.add_argument("--concurrency", type=int,
                     default=int(os.environ.get("V2K_ASR_CONCURRENCY", "4")),
-                    help="mimo-asr only: parallel chunk transcriptions "
+                    help="mimo-asr / qwen-asr: parallel chunk transcriptions "
                          "(default 4, $V2K_ASR_CONCURRENCY)")
     return ap
 

@@ -99,8 +99,16 @@ PY="$SKILL_ROOT/.venv/bin/python"
 | 中文课程库、失败重跑 | [批处理与续跑](references/batch-resume.md) |
 | Anki、DOCX/PDF、输出验收 | [产物说明](references/outputs.md) |
 | 可选云端处理 | [端点与数据边界](references/cloud.md) |
+| 百炼／千问 Token Plan ASR（`qwen-asr`，qwen-audio-3.0-asr-flash） | [Qwen ASR flash 说明](references/qwen-asr.md) |
 | 模型与资源选择 | [硬件参考](references/hardware-profiles.md) |
 | 自定义笔记结构 | [模板说明](references/templates.md) |
+
+云端 ASR 默认走 `qwen-asr`（百炼／千问 Token Plan 的语音识别 flash 模型
+`qwen-audio-3.0-asr-flash`）：`bash scripts/asr_qwen_tokenplan.sh --video … --out-dir …`
+会从 `~/.bailian/config.json` 解析**Token Plan** 凭据并写入环境变量，产物与本地后端一致。
+计费走套餐（token-plan 为默认 profile）；按量计费的 workspace 凭据默认拒绝，需要显式
+`BAILIAN_ALLOW_PAYG=1` 才可用，避免误产生阿里云现金扣费。批处理用 `--asr-backend qwen`。
+凭据状态与限制见 [Qwen ASR flash 说明](references/qwen-asr.md)。
 
 默认笔记配方使用 `--format html`，同时生成 Markdown 与 HTML。
 `build_knowledge.py --format all` 不会替你生成图文笔记或 Anki 包，二者有独立步骤。

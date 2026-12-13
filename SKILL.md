@@ -162,6 +162,34 @@ run manifests. `mm_caption.py` calls Ollama unless you give it `--api-base`, and
 a cloud notes endpoint does not by itself replace the route-3 OCR stage. Read
 [cloud.md](references/cloud.md).
 
+### ASR default here: Bailian Qwen ASR flash (Token Plan)
+
+This installation's stated preference is that **ASR goes to the Qwen ASR flash
+model on the Bailian Token Plan** (`qwen-audio-3.0-asr-flash`), not to local
+Whisper and never to metered pay-as-you-go. So for route 2 / route 3 on narrated
+input, run the wrapper below by default; only use local faster-whisper/FunASR
+when the user asks for offline/local-only processing or the material must not
+leave the machine (then say so, and do not upload). Use the `qwen-asr` backend
+instead of hand-rolling a compatible-mode call:
+
+```bash
+SKILL_ROOT="/absolute/path/to/video2knowledge"
+bash "$SKILL_ROOT/scripts/asr_qwen_tokenplan.sh" \
+  --video "/absolute/path/video.mp4" --out-dir "/absolute/runs/name" --language zh
+```
+
+It resolves the Bailian **Token Plan** credential from `~/.bailian/config.json`
+into the environment (never argv) and writes the same
+`subtitles.{srt,vtt,json}` every other backend writes, so the rest of the
+pipeline is unchanged. Only the extracted 16 kHz audio leaves the machine.
+
+Billing: the token-plan profile is the default and calls are covered by the
+plan. The metered pay-as-you-go workspace key is refused unless
+`BAILIAN_ALLOW_PAYG=1`; never switch profiles to "make it work" — this account
+must not accumulate metered charges. Read
+[qwen-asr.md](references/qwen-asr.md) for limits and the credential status
+before promising a cloud run.
+
 ## References to load only as needed
 
 - [runtime.md](references/runtime.md): root/interpreter resolution, install and preflight.
@@ -171,6 +199,8 @@ a cloud notes endpoint does not by itself replace the route-3 OCR stage. Read
 - [batch-resume.md](references/batch-resume.md): supported batch scope, state and retries.
 - [outputs.md](references/outputs.md): output schemas, Anki IDs and acceptance.
 - [cloud.md](references/cloud.md): opt-in endpoint commands and upload boundaries.
+- [qwen-asr.md](references/qwen-asr.md): the Bailian / Qwen ASR flash backend
+  (`qwen-asr`, Token Plan default) — command, credential resolution, limits.
 - [hardware-profiles.md](references/hardware-profiles.md): sizing details; check live detection.
 - [templates.md](references/templates.md): custom knowledge document templates.
 - [engineering-notes.md](references/engineering-notes.md): historical sample measurements.

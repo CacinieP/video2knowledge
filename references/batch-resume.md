@@ -22,8 +22,13 @@ Run exactly the same command without `--dry-run`. Use `--limit 1` for an initial
 smoke run; `--order` prioritizes top-level directory substrings. Set
 `--text-model` / `--vlm-model` to already-tested models. For FunASR add
 `--asr-backend funasr --asr-python "/absolute/path/.venv-funasr/bin/python"`
-(or the Windows interpreter). There is no general `--language` or cloud-ASR flag
-on this batch driver. Corrector built-ins include Mandarin music terms: for an
+(or the Windows interpreter). For cloud ASR use
+`--asr-backend qwen` — Bailian Qwen ASR flash on the Token Plan
+(`qwen-audio-3.0-asr-flash`); it resolves the plan credential from
+`~/.bailian/config.json` and refuses the metered workspace key unless
+`BAILIAN_ALLOW_PAYG=1` is set. The driver uploads each video's extracted audio
+to Bailian for that stage, so confirm the cloud destination with the user first.
+There is no general `--language` flag on this batch driver (it hardcodes zh). Corrector built-ins include Mandarin music terms: for an
 unrelated course choose relevant glossary/blocks or `--no-homophone-fix`.
 
 ## Read state before changing it

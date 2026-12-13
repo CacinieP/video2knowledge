@@ -95,7 +95,7 @@ def parse_markdown(md: str) -> list[dict]:
                 i += 1
             blocks.append({"t": "ol", "items": items})
             continue
-        m = re.match(r"^!\[([^\]]*)\]\(([^)]+)\)\s*$", s)
+        m = re.match(r"^!\[([^\]]*)\]\((.+)\)\s*$", s)
         if m:
             blocks.append({"t": "img", "alt": m.group(1), "path": m.group(2)})
             i += 1
@@ -103,6 +103,9 @@ def parse_markdown(md: str) -> list[dict]:
         buf = []
         while i < len(lines) and lines[i].strip() and not re.match(
                 r"^(#{1,6}\s|>|-{3,}$|\||[-*]\s|\d+[.)]\s|```|!\[)", lines[i].strip()):
+            buf.append(lines[i].strip())
+            i += 1
+        if not buf:  # matched nothing (e.g. malformed image line) — never stall
             buf.append(lines[i].strip())
             i += 1
         blocks.append({"t": "p", "text": " ".join(buf)})
