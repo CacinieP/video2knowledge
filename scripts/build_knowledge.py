@@ -100,20 +100,23 @@ def build_interleaved_text(segs: list[dict]) -> str:
         # the fused prompt is the only place a small text model sees the slide
         # at all: skeleton rows and decode loops here become "knowledge" in the
         # summary, so they are filtered at the source, not in the rendered view
+        # The merge note ("讲述与画面词面重叠极低,画面归属可能错位,供参考") is NOT
+        # inlined here any more. It is an operator annotation, and measured on the
+        # 组合数学 corpus 2947 of 7918 segments carried it — a 1B model reading
+        # "…可能错位" writes about the warning instead of the lecture: one shipped
+        # card read "求解时需要注意什么？ → 需确保讲述与画面词面重叠极低，画面归属
+        # 可能错位。" The note stays in merged.json for humans and for the ⚠️ log.
         vis = strip_degenerate_visual(s.get("visual") or "")
-        # merge_visual.py semantic-check notes surface as ⚠️ so the model knows
-        # this visual attribution is swapped-from-timestamp or uncertain
-        warn = f"  | ⚠️{s['note'].strip()}" if s.get("note") else ""
         if vis:
             # mark by content identity to avoid repeating identical visual text
             vid = hash(vis)
             if vid in seen_visual:
-                lines.append(f"[{ts}] 🎙️{audio}{warn}  | 🖼️(画面同上)")
+                lines.append(f"[{ts}] 🎙️{audio}  | 🖼️(画面同上)")
             else:
                 seen_visual.add(vid)
-                lines.append(f"[{ts}] 🎙️{audio}{warn}\n🖼️画面:\n{vis}")
+                lines.append(f"[{ts}] 🎙️{audio}\n🖼️画面:\n{vis}")
         else:
-            lines.append(f"[{ts}] 🎙️{audio}{warn}")
+            lines.append(f"[{ts}] 🎙️{audio}")
     return "\n".join(lines)
 
 
@@ -597,7 +600,10 @@ _ECHO_RE = re.compile(
     # The `qa` prompt's old worked example, which shipped as real Q&A cards in
     # 7 documents ("Q: 这段话的核心观点是什么? A: 协作是成就伟业的关键。"), plus the
     # filler questions the model invents when it has nothing to ask.
-    r"|这段话的核心观点|协作是成就伟业|^Q[:：]\s*答案(是什么|在哪里)")
+    r"|这段话的核心观点|协作是成就伟业|^Q[:：]\s*答案(是什么|在哪里)"
+    # merge_visual's operator note, which was inlined into the prompt for 37% of
+    # segments and produced a card about the warning itself.
+    r"|画面归属可能错位|词面重叠极低")
 
 
 def _strip_echo(lines: list[str]) -> list[str]:

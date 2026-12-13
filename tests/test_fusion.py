@@ -186,13 +186,21 @@ def test_qa_pair_dedup():
           len(pairs) == 2 and pairs[0][1].startswith("长期股权投资"))
 
 
-def test_interleaved_note_marker():
+def test_interleaved_note_is_not_surfaced() -> None:
+    """The merge note is an operator annotation and must NOT reach the model.
+
+    This test used to require the opposite ("⚠️ note surfaced to the LLM"), which
+    is why the defect survived: with 2947 of 7918 segments carrying the note, the
+    model started writing *about the warning* — one shipped card read
+    "求解时需要注意什么？ → 需确保讲述与画面词面重叠极低，画面归属可能错位。"
+    """
     segs = [{"start": 101.0, "end": 103.0, "text": "权益法调整账面价值",
              "visual": "| 权益法 | 调整 |", "match": "semantic-swap",
              "note": "时间戳画面[01:40]与讲述词面重叠极低,已换绑"}]
     text = bk.build_interleaved_text(segs)
-    check("interleave: ⚠️ note surfaced to the LLM", "⚠️" in text
-          and "换绑" in text and "🖼️画面" in text)
+    check("interleave: visual text kept", "🖼️画面" in text and "权益法" in text)
+    check("interleave: operator note not fed to the model",
+          "⚠️" not in text and "换绑" not in text and "重叠极低" not in text)
 
 
 def test_merge_cli_roundtrip(tmp_path: Path):
@@ -231,7 +239,7 @@ def main() -> int:
         test_hotwords_cli(tmp)
         print("build_knowledge:")
         test_qa_pair_dedup()
-        test_interleaved_note_marker()
+        test_interleaved_note_is_not_surfaced()
         print("cli round-trip:")
         test_merge_cli_roundtrip(tmp)
     print(f"\nALL {PASS} CHECKS PASSED")

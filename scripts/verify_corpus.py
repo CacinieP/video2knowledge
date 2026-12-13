@@ -43,6 +43,10 @@ DEFAULTS = {
     "skeleton": ["| 列 | 列 |", "| --- | --- |", "| :--- | :--- |",
                  "| 行 | 列 |", "| 无文字 | 无文字 |", "| ... | ... |"],
     "degraded": "本地模型不可用",
+    # merge_visual's operator annotation ("讲述与画面词面重叠极低,画面归属可能错位,
+    # 供参考"). It is a tool warning, never lecture content; it leaked into the
+    # prompt for 37% of segments and one card was written *about* it.
+    "merge_note": ["画面归属可能错位", "词面重叠极低"],
 }
 
 HARD = [
@@ -54,6 +58,7 @@ HARD = [
     ("OCR 里出现占位表骨架 / 模型自造表头", "skeleton"),
     ("要点速览同一句换个时间戳重复", "bullet_dup"),
     ("画面要点里出现裸长小数（数字解码环）", "decimal_noise"),
+    ("知识/卡片里出现工具告警文字（画面归属…）", "merge_note"),
 ]
 
 BARE_LONG_DECIMAL = re.compile(r"^\s*-\s*\[\d\d:\d\d\]\s*\d+\.\d{6,}\s*$")
@@ -179,6 +184,13 @@ def main() -> int:
         if cards.is_file():
             stats["cards"] += max(sum(1 for r in cards.read_text(
                 encoding="utf-8", errors="ignore").splitlines() if r.strip()) - 1, 0)
+        # The operator annotation must not reach the reader, in the document or
+        # in a card.
+        blob = knowledge
+        if cards.is_file():
+            blob += cards.read_text(encoding="utf-8", errors="ignore")
+        if any(n in blob for n in spec["merge_note"]):
+            fails["merge_note"].append(name)
         try:
             stats["segs"] += len(json.loads(
                 (d / "subtitles.json").read_text(encoding="utf-8")).get("segments", []))
