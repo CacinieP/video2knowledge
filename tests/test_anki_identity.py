@@ -70,3 +70,34 @@ def test_explicit_source_id_survives_export_directory_move(tmp_path, monkeypatch
     rows[0]["source"] = "merged.json (20 ASR)"
     b, _ = export(tmp_path / "new", monkeypatch, rows, source_id="course/video-a")
     assert a == b
+
+
+def test_tags_column_becomes_a_real_anki_tag(tmp_path, monkeypatch):
+    """A marking like 待核对 must be visible in Anki, not hidden in a field.
+
+    `tags` used to be written only as a note field, which the card template never
+    renders — so a reviewed card carried its warning somewhere nobody would see it.
+    """
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    csv_path = tmp_path / "cards.csv"
+    with csv_path.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["question", "answer", "tags",
+                                          "timestamp", "source"])
+        w.writeheader()
+        w.writerow({"question": "Q1?", "answer": "A1", "tags": "待核对",
+                    "timestamp": "", "source": "s"})
+        w.writerow({"question": "Q2?", "answer": "A2", "tags": "",
+                    "timestamp": "", "source": "s"})
+    out = tmp_path / "cards.apkg"
+    monkeypatch.setattr(sys, "argv", ["gen_apkg", "--csv", str(csv_path),
+                                      "--out", str(out), "--deck", "D",
+                                      "--source-id", "x"])
+    assert gen_apkg.main() == 0
+    with zipfile.ZipFile(out) as archive:
+        db = tmp_path / "c.anki2"
+        db.write_bytes(archive.read("collection.anki2"))
+    with closing(sqlite3.connect(db)) as conn:
+        tags = {fields.split("\x1f")[0]: t for fields, t in
+                conn.execute("SELECT flds, tags FROM notes")}
+    assert tags["Q1?"].strip() == "待核对"
+    assert not tags["Q2?"].strip()
