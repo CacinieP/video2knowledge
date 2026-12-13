@@ -688,6 +688,26 @@ def _dedupe_bullets(lines: list[str]) -> list[str]:
     return out
 
 
+def _asks_quantity(q: str) -> bool:
+    return bool(re.search(r"多少|几(种|个|场|次|步|条|列|行)?|几种", q or ""))
+
+
+def _has_numeral(s: str) -> bool:
+    """ASCII digits or Chinese numerals — "四种" answers "多少种" as well as "4"."""
+    return bool(re.search(r"[0-9０-９]|[一二三四五六七八九十百千万亿两]", s or ""))
+
+
+def is_vacuous_answer(question: str, answer: str) -> bool:
+    """True when a quantity question got an answer with no quantity in it.
+
+    Measured on the 组合数学 corpus by reading 30 sampled cards: every one of the
+    5 vacuous answers had this shape — the teacher deferred ("下节课深入分析")
+    and the model filled the hole with "取决于…/通常…/会变化". A card that asks
+    "多少" and answers without a number is not a study card.
+    """
+    return _asks_quantity(question) and not _has_numeral(answer)
+
+
 # Q&A is generated per chunk, not in one shot over the whole transcript.
 #
 # A 1B model asked for "6 to 10 pairs" over a 10k-char transcript returns **2**
@@ -721,6 +741,7 @@ def build_qa(ask, host: str, instruction: str, sublabel: str, sub: str,
                 [ln for ln in _strip_fence(resp).splitlines() if ln.strip()]))
     pairs = _dedupe_qa_pairs(_parse_qa_pairs(collected))
     pairs = [(q, a) for q, a in pairs if looks_like_question(q)]
+    pairs = [(q, a) for q, a in pairs if not is_vacuous_answer(q, a)]
     return "\n".join(f"Q: {q}\nA: {a}" for q, a in pairs[:cap])
 
 

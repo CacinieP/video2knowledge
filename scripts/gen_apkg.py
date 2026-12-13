@@ -14,6 +14,7 @@ import argparse
 import csv
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -85,11 +86,16 @@ def main() -> int:
     with args.csv.open(encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for row in reader:
+            # `tags` is both a field (kept for the CSV round-trip) and a real Anki
+            # tag, so a marking like 待核对 is visible in the browser instead of
+            # being invisible inside a field the card template never shows.
+            raw_tags = (row.get("tags") or "").strip()
             note = genanki.Note(
                 model=MODEL,
                 fields=[row.get("question", ""), row.get("answer", ""),
-                        row.get("tags", ""), row.get("timestamp", ""),
+                        raw_tags, row.get("timestamp", ""),
                         row.get("source", "")],
+                tags=[t for t in re.split(r"[,，;\s]+", raw_tags) if t],
                 guid=note_guid(args.deck, row, args.source_id or str(args.csv.resolve())),
             )
             deck.add_note(note)

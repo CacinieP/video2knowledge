@@ -487,6 +487,26 @@ def test_statement_shaped_questions_are_dropped():
     assert "母函数是什么" in out
 
 
+def test_a_quantity_question_answered_without_a_quantity_is_vacuous():
+    """Read from the 30-card sample: all 5 vacuous answers had this shape.
+
+    The teacher deferred ("下节课深入分析") and the model filled the hole with
+    "取决于…/通常…/会变化", which no reader can study from.
+    """
+    assert bk.is_vacuous_answer("小组赛有多少场？", "小组赛通常有若干场，具体取决于安排。")
+    assert bk.is_vacuous_answer("图像有多少个？", "数量由着色方案决定，取决于颜色分布。")
+
+
+def test_a_real_number_keeps_the_card():
+    assert not bk.is_vacuous_answer("两色四顶点有多少种方案？", "共有 16 种。")
+    # Chinese numerals count: "四种" answers "多少种" as well as "4" does
+    assert not bk.is_vacuous_answer("四阶幻方构造方法有哪些？", "共有四种。")
+
+
+def test_a_non_quantity_question_is_not_judged():
+    assert not bk.is_vacuous_answer("汉诺塔问题是什么？", "它是一种递归问题。")
+
+
 def test_a_bullet_restated_at_another_timestamp_is_dropped():
     """The collapse signature: same sentence, different timestamp each time.
 
