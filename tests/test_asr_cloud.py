@@ -68,8 +68,11 @@ def _wav(tmp_path, name="audio_16k.wav"):
 # dispatch table
 # --------------------------------------------------------------------------
 
-def test_dispatch_table_exposes_exactly_three_backends():
-    assert set(ac.BACKENDS) == {"faster-whisper", "openai-api", "mimo-asr"}
+def test_dispatch_table_exposes_exactly_four_backends():
+    # qwen-asr is the Bailian / Qwen Token Plan ASR flash backend; funasr is
+    # still deliberately outside this table (separate interpreter).
+    assert set(ac.BACKENDS) == {"faster-whisper", "openai-api", "mimo-asr",
+                                "qwen-asr"}
 
 
 def test_dispatch_values_are_callable():
@@ -113,7 +116,7 @@ def test_backend_choices_reject_funasr():
 
 
 def test_cloud_backends_are_selectable():
-    for b in ("openai-api", "mimo-asr"):
+    for b in ("openai-api", "mimo-asr", "qwen-asr"):
         ns = ac._build_parser().parse_args(
             ["--video", "x.mp4", "--out-dir", "/tmp/y", "--backend", b])
         assert ns.backend == b
@@ -185,6 +188,41 @@ def test_openai_api_missing_key_fails_naming_the_variable(monkeypatch):
                                  api_base="https://api.example.com/v1",
                                  api_model="whisper-1"), Path("/tmp/fake.wav"))
     assert "V2K_TEST_KEY" in str(ei.value)
+
+
+def test_qwen_missing_key_fails_naming_the_variable(monkeypatch):
+    monkeypatch.delenv("V2K_TEST_KEY", raising=False)
+    with pytest.raises(RuntimeError) as ei:
+        ac._run_qwen_asr(_args(backend="qwen-asr", api_key_env="V2K_TEST_KEY"),
+                         Path("/tmp/fake.wav"))
+    assert "V2K_TEST_KEY" in str(ei.value)
+
+
+def test_qwen_defaults_to_the_bailian_key_variable(monkeypatch):
+    """The parser-wide --api-key-env default is OPENAI_API_KEY; on a machine with
+    only a Bailian key the qwen backend must fall back to DASHSCOPE_API_KEY
+    instead of reporting a missing key."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "sk-test-not-a-real-key")
+    seen = {}
+
+    def fake_chunk(path, api_base, api_key, model, language=None, context=None,
+                   **kw):
+        seen.update(base=api_base, model=model, key=api_key)
+        return {"output": {"output": {"sentence": {
+            "begin_time": 0, "end_time": 1000, "text": "测试",
+            "words": [{"begin_time": 0, "end_time": 1000, "text": "测试",
+                       "punctuation": "。"}]}}}}
+
+    import asr_qwen
+    monkeypatch.setattr(asr_qwen, "transcribe_chunk", fake_chunk)
+    monkeypatch.setattr(ac, "_ffprobe_duration", lambda p: 1.0)
+    monkeypatch.setattr(ac, "_extract_span", lambda *a, **k: None)
+    wav = Path("/tmp/fake_qwen.wav")
+    segs, _ = ac._run_qwen_asr(_args(backend="qwen-asr", language="zh"), wav)
+    assert seen["model"] == ac.QWEN_DEFAULT_MODEL
+    assert seen["key"] == "sk-test-not-a-real-key"
+    assert segs and segs[0]["text"] == "测试。"
 
 
 def test_mimo_missing_key_fails_naming_the_variable(monkeypatch):

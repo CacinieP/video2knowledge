@@ -13,6 +13,7 @@ user's global environment.
 | Step | Data sent when enabled |
 |---|---|
 | `asr_caption.py --backend openai-api` / `mimo-asr` | extracted audio / audio chunks |
+| `asr_caption.py --backend qwen-asr` / `asr_qwen_tokenplan.sh` | extracted 16 kHz audio, base64 in ≤170 s chunks |
 | `build_knowledge.py --api-base` | subtitle or fused audio/OCR text |
 | `build_notes.py --api-base` | narration text for headings/notes |
 | cloud notes plus `--describe-frames` | selected frame images, plus text |
@@ -24,6 +25,15 @@ the user's choice; an environment setting is not permission to override a
 local-only request. Do not claim videos/frames never leave the machine without
 checking the selected route. Do not put secret values in command arguments,
 example manifests, logs or published files.
+
+## Bailian Qwen ASR flash (installed default for cloud ASR)
+
+`--backend qwen-asr` is the Token Plan's ASR flash model
+(`qwen-audio-3.0-asr-flash`). It is not an OpenAI `/audio/transcriptions` call:
+it POSTs DashScope multimodal-generation with base64 WAV and reads word-level
+timestamps. `scripts/asr_qwen_tokenplan.sh` wraps it and resolves the Bailian
+credential from `~/.bailian/config.json` into the environment. Details,
+credential profiles and limits: [qwen-asr.md](qwen-asr.md).
 
 ## OpenAI-compatible examples
 

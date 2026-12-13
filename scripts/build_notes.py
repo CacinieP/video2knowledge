@@ -160,10 +160,11 @@ def describe_frame(host: str, model: str, jpg: Path) -> str:
     b64 = base64.b64encode(jpg.read_bytes()).decode()
     r = http_generate(host, {"model": model, "prompt": DESC_PROMPT, "images": [b64],
                              "stream": False, "think": False,
-                             "options": {"temperature": 0.2, "num_predict": 160}})
+                             "options": {"temperature": 0.2, "num_predict": 160,
+                                         "num_ctx": 16384}})
     text = r.get("response", "").strip()
     if "</think>" in text:  # some models leak the reasoning chain
-        text = text.rsplit(" response", 1)[1].strip()
+        text = text.rsplit("</think>", 1)[1].strip()
     return clean_desc(text.replace("\n", " "))
 
 
@@ -649,7 +650,12 @@ def main() -> int:
                          "The key is never read from argv.")
     ap.add_argument("--title", default=None, help="note title (default: video basename)")
     ap.add_argument("--lang", choices=["zh", "en"], default="zh",
-                    help="prompt/output language (default zh)")
+                    help="note language (zh or en)")
+    ap.add_argument("--workers", type=int,
+                    default=int(os.environ.get("V2K_NOTES_WORKERS", "4")),
+                    help="parallel section builders, each holding one ollama "
+                         "connection (default: 4; set 1 when the local ollama "
+                         "build wedges on concurrent vision requests)")
     ap.add_argument("--host", default=os.environ.get("OLLAMA_HOST",
                                                      "http://localhost:11434"))
     args = ap.parse_args()
@@ -751,7 +757,8 @@ def main() -> int:
     print(f"[notes] {len(frames)} key frames x {len(segs)} segments; "
           f"text={model or 'off'} vlm={vlm_model or 'off'}", file=sys.stderr)
     sections = build_sections(args.host, model, vlm_model, frames, segs,
-                              describe=vlm_model is not None, lang=args.lang)
+                              describe=vlm_model is not None, lang=args.lang,
+                              workers=args.workers)
     sections = collapse_trailing_visual_nodes(sections)
 
     duration = segs[-1]["end"] if segs else 0.0
