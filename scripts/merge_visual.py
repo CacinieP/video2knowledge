@@ -11,19 +11,17 @@ Output schema (merged.json):
     "asr_source": "...", "visual_source": "...",
     "segments": [
       {"start":..,"end":..,"text":"<ASR line>","visual":"<on-screen text/table>",
-       "match":"time|semantic-swap|weak","note":"..."},
+       "visual_index":0,"match":"time|semantic-swap|weak|none","note":"..."},
       ...
     ],
-    "visual_blocks": [{"start":..,"end":..,"text":"<full OCR of a slide>"}]
+    "visual_blocks": [{"start":..,"end":..,"text":"<full OCR of a slide>",
+                       "matched":true,"frame_file":"frames/frame_000001.jpg"}]
   }
 
 Alignment rules, in order:
-  1. TIMESTAMP: for each ASR segment, attach the visual caption whose window
-     [vc.start-2, vc.end] covers the segment midpoint (±tolerance). An UNUSED
-     caption is preferred; a caption attaches to AT MOST ONE consecutive run of
-     segments so a huge table is not repeated on every narration line; when no
-     unused caption covers the moment, the used one that covers it is
-     re-attached (a long-lived slide keeps its table instead of going empty).
+  1. TIMESTAMP: prefer a visual covering the narration midpoint in [start, end).
+     Tolerance can fill a gap, but cannot displace the current slide or claim
+     a frame after speech ends. Within each tier, prefer unused captions.
   2. SEMANTIC CHECK (default on, --no-semantic to disable): the speaker often
      lags or leads the slide deck — narrating slide N while slide N+1 is
      already up, or ASR timestamps drift. After the timestamp pick, score the
@@ -38,9 +36,9 @@ Alignment rules, in order:
      (see --weak-overlap / --swap-margin) to keep timestamp authority.
 
 This is the "dual-path fusion" bridge between Path 1 (VLM) and Path 2 (ASR).
-The output is consumed by build_knowledge.py --merged, which interleaves audio
-text with visual tables/formulas (and surfaces swap/weak notes as ⚠️ markers)
-so the LLM sees both at each timestamp.
+The output is consumed by build_knowledge.py --merged. visual_index is the
+zero-based index after semantic alignment. Unmatched frames retain their own
+time and optional frame_file (relative to the visual captions).
 
 Usage:
     python3 merge_visual.py --subtitles run/subtitles.json --visual run/captions.json
@@ -112,21 +110,21 @@ def _fmt(sec: float) -> str:
 
 
 def find_visual_for(mid: float, visual: list[dict], used: set[int],
-                    tolerance: float) -> int:
-    """Index of the first UNUSED visual caption whose [start-tol, end] window
-    covers `mid`; falling back to the first USED one that covers it (re-attach:
-    a long-lived slide keeps its table instead of going visually empty); else -1.
-
-    Returns the index (not the dict) so the caller avoids an O(n) list.index
-    lookup per segment (O(n^2) overall on long videos)."""
-    fallback = -1
+                    tolerance: float, narration_end: float = float("inf")) -> int:
+    """Prefer exact coverage, even if an upcoming frame is still unused."""
+    fallback = early = -1
     for i, vc in enumerate(visual):
-        if vc["start"] - tolerance <= mid <= vc["end"]:
+        if vc["start"] >= narration_end:
+            continue
+        if vc["start"] <= mid < vc["end"]:
             if i not in used:
                 return i
             if fallback < 0:
                 fallback = i
-    return fallback
+        elif vc["start"] - tolerance <= mid < vc["start"]:
+            if early < 0 or (early in used and i not in used):
+                early = i
+    return fallback if fallback >= 0 else early
 
 
 def merge(asr: list[dict], visual: list[dict], tolerance: float = 2.0,
@@ -139,10 +137,11 @@ def merge(asr: list[dict], visual: list[dict], tolerance: float = 2.0,
     swaps = 0
     weak = 0
     vtok = [_tokens(str(v.get("text", ""))) for v in visual]
+    narration_end = max((a["end"] for a in asr), default=0)
     for a in asr:
         mid = (a["start"] + a["end"]) / 2
-        i = find_visual_for(mid, visual, used, tolerance)
-        final_i, match, note = i, "time", None
+        i = find_visual_for(mid, visual, used, tolerance, narration_end)
+        final_i, match, note = i, "time" if i >= 0 else "none", None
         if i >= 0 and semantic:
             a_toks = _tokens(str(a.get("text", "")))
             # too little narration / too little OCR text to judge — trust time
@@ -154,6 +153,8 @@ def merge(asr: list[dict], visual: list[dict], tolerance: float = 2.0,
                         if not 0 <= j < len(visual):
                             continue
                         vj = visual[j]
+                        if vj["start"] >= narration_end:
+                            continue
                         lo, hi = vj["start"] - tolerance, vj["end"]
                         dist = (lo - mid) if mid < lo else ((mid - hi) if mid > hi else 0.0)
                         if dist > swap_window:
@@ -186,6 +187,8 @@ def merge(asr: list[dict], visual: list[dict], tolerance: float = 2.0,
                 used.add(final_i)
         seg = {"start": a["start"], "end": a["end"],
                "text": a["text"], "visual": vtext, "match": match}
+        if final_i >= 0:
+            seg["visual_index"] = final_i
         if note:
             seg["note"] = note
         segs.append(seg)
@@ -197,6 +200,7 @@ def merge(asr: list[dict], visual: list[dict], tolerance: float = 2.0,
         "semantic_swaps": swaps,
         "weak_attribution": weak,
         "segments": segs,
+        "visual_blocks": [{**v, "matched": i in used} for i, v in enumerate(visual)],
     }
 
 
@@ -247,8 +251,6 @@ def main() -> int:
     # keep full visual blocks for reference
     result["asr_source"] = str(args.subtitles)
     result["visual_source"] = str(args.visual)
-    result["visual_blocks"] = [{"start": v["start"], "end": v["end"], "text": v["text"]}
-                                for v in visual]
 
     out = args.out or args.visual.parent / "merged.json"
     out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")

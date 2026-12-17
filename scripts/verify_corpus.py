@@ -23,12 +23,14 @@ could not be checked, but negative or inverted intervals still fail.
 """
 from __future__ import annotations
 
+import csv
 import json
-import math
 import re
-import subprocess
 import sys
 from pathlib import Path
+
+from card_grounding import audit_artifacts
+from media_time import finite_seconds, media_duration, read_json
 
 DEFAULTS = {
     # Words a frame-description prompt leaked into the text on a mathematics
@@ -69,67 +71,13 @@ HARD = [
     ("要点速览同一句换个时间戳重复", "bullet_dup"),
     ("画面要点里出现裸长小数（数字解码环）", "decimal_noise"),
     ("知识/卡片里出现工具告警文字（画面归属…）", "merge_note"),
+    ("公式或答案冲突待核验", "math_conflict"),
     *TIME_CHECKS,
 ]
 
 BARE_LONG_DECIMAL = re.compile(r"^\s*-\s*\[\d\d:\d\d\]\s*\d+\.\d{6,}\s*$")
 # fmt_mmss uses unbounded total minutes. Some models instead emit H:MM:SS.
 TIMESTAMP = re.compile(r"\[(-?)(?:(\d+):)?(\d+):(\d{2})\]")
-
-
-def read_json(path: Path):
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-
-
-def finite_seconds(value) -> float | None:
-    if isinstance(value, bool):
-        return None
-    try:
-        seconds = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return seconds if math.isfinite(seconds) else None
-
-
-def media_duration(d: Path, subtitles) -> tuple[float | None, str | None]:
-    """Prefer ffprobe metadata, then the original local video in a batch build."""
-    source = read_json(d / "source.json")
-    if isinstance(source, dict):
-        meta = source.get("format", source)
-        duration = finite_seconds(meta.get("duration")) if isinstance(meta, dict) else None
-        if duration is not None and duration > 0:
-            return duration, "source.json"
-
-    frames = read_json(d / "frames" / "frames.json")
-    video = frames.get("video") if isinstance(frames, dict) else None
-    if isinstance(video, str) and Path(video).is_absolute() and Path(video).is_file():
-        try:
-            result = subprocess.run(
-                ["ffprobe", "-v", "error", "-protocol_whitelist", "file",
-                 "-show_entries", "format=duration", "-of", "csv=p=0", video],
-                capture_output=True, text=True, check=True, timeout=10)
-            duration = finite_seconds(result.stdout)
-            if duration is not None and duration > 0:
-                return duration, "ffprobe"
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass  # A copied corpus may have no usable source video or ffprobe.
-
-    # FunASR writes the end of the last utterance into duration. Silence
-    # after that point can still contain valid visual evidence.
-    engine = d / "asr_engine.txt"
-    try:
-        if engine.is_file() and engine.read_text(encoding="utf-8").startswith("funasr:"):
-            return None, None
-    except (OSError, UnicodeError):
-        return None, None
-    if isinstance(subtitles, dict):
-        duration = finite_seconds(subtitles.get("duration"))
-        if duration is not None and duration > 0:
-            return duration, "subtitles.json"
-    return None, None
 
 
 def check_intervals(data, filename: str, duration: float | None) -> tuple[list, list[dict]]:
@@ -239,6 +187,7 @@ def main() -> int:
         return 1
     fails: dict[str, list[str]] = {k: [] for _, k in HARD}
     timing = {}
+    math_conflicts = {}
     unverified_duration = []
     stats = {"episodes": len(eps), "done": 0, "cards": 0, "segs": 0,
              "nodes": 0, "nodes_with_pic": 0, "bullets": 0, "visual_lines": 0,
@@ -307,9 +256,25 @@ def main() -> int:
             fails["decimal_noise"].append(name)
 
         cards = d / "cards.csv"
+        pairs = []
         if cards.is_file():
-            stats["cards"] += max(sum(1 for r in cards.read_text(
-                encoding="utf-8", errors="ignore").splitlines() if r.strip()) - 1, 0)
+            with cards.open(encoding="utf-8-sig", errors="ignore", newline="") as fh:
+                pairs = [((r.get("question") or "").strip(), (r.get("answer") or "").strip())
+                         for r in csv.DictReader(fh)]
+            stats["cards"] += len(pairs)
+        audit = audit_artifacts(d, segments, caps, knowledge, pairs)
+        # The builder redacts disputed answers and omits their cards. Keep
+        # the original conflict visible until the flagged document is rebuilt.
+        pending = ("## 公式与答案待核验" in knowledge or
+                   "## Math claims pending review" in knowledge)
+        # A CSV-only rebuild can leave an older, unmarked knowledge.md.
+        review = read_json(d / "math_review.json")
+        saved = review.get("conflicts") if isinstance(review, dict) else None
+        if audit["conflicts"] or pending or saved:
+            fails["math_conflict"].append(name)
+            math_conflicts[episode] = {"conflicts": saved or audit["conflicts"],
+                                       "card_rows": [i + 1 for i in audit["blocked_rows"]
+                                                     if i < len(pairs)]}
         # The operator annotation must not reach the reader, in the document or
         # in a card.
         blob = knowledge
@@ -346,7 +311,8 @@ def main() -> int:
     if report_path:
         report_path.write_text(json.dumps(
             {"stats": stats, "fails": fails, "passed": not failed,
-             "timing": timing, "unverified_duration": unverified_duration},
+             "timing": timing, "unverified_duration": unverified_duration,
+             "math_conflicts": math_conflicts},
             ensure_ascii=False, indent=2), encoding="utf-8")
     return 1 if failed else 0
 

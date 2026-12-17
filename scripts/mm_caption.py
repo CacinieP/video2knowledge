@@ -21,7 +21,7 @@ Ollama entirely):
 
 Outputs (in --out-dir):
     captions.srt      # timestamped subtitles
-    captions.json     # [{"start","end","text"}, ...]
+    captions.json     # [{"start","end","text","frame_file"}, ...]
 """
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ import argparse
 import base64
 import difflib
 import json
+import math
 import os
 import sys
 import time
@@ -281,6 +282,17 @@ def to_srt(records: list[dict]) -> str:
     return "\n".join(blocks)
 
 
+def _caption(frame: dict, text: str, out_dir: Path) -> dict:
+    """Keep the actual OCR image, including recovered frames, addressable after a move."""
+    row = {"start": frame["t"], "end": None, "text": text}
+    path, root = Path(frame["file"]).resolve(), out_dir.resolve()
+    if path.is_relative_to(root):
+        row["frame_file"] = path.relative_to(root).as_posix()
+    if "time_source" in frame:
+        row["time_source"] = frame["time_source"]
+    return row
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Multimodal captioning via Ollama VLM")
     ap.add_argument("--video", required=True, type=Path)
@@ -351,7 +363,7 @@ def main() -> int:
                            args.dedup_fps, args.dedup_hamming, args.max_frames,
                            hash_size=args.hash_size, hash_mode=args.hash_mode)
     mdata = json.loads(manifest.read_text())
-    frames = mdata["frames"]
+    frames = sorted(mdata["frames"], key=lambda fr: fr["t"])
     prompt = PROMPT_OCR if args.prompt_ocr else PROMPT
     ocr_gate = args.prompt_ocr and not args.no_ocr_dedup
     print(f"[mm] {len(frames)} frames to caption with {args.model}"
@@ -362,8 +374,21 @@ def main() -> int:
     dropped = 0
     blank = 0
     prev_text: str | None = None
-    last_t = frames[-1]["t"] if frames else 0.0
+    # Sparse anchors can precede the last successful appeal by minutes.
+    # Use the source duration measured during extraction, probing older manifests.
+    duration = mdata.get("duration")
+    if duration is None:
+        from extract_frames import ffprobe_duration
+        duration = ffprobe_duration(args.video)
+    appeals = mdata.get("suspects") or []
+    if not math.isfinite(duration) or duration <= 0 or any(
+            not 0 <= fr["t"] < duration for fr in frames + appeals):
+        print("[err] frame timestamp outside video duration", file=sys.stderr)
+        return 2
     for i, fr in enumerate(frames):
+        # At high sampling rates FFmpeg may emit the same source frame twice.
+        if captions and fr["t"] == captions[-1]["start"]:
+            continue
         t0 = time.time()
         try:
             text = caption_frame(args.host, args.model, Path(fr["file"]), prompt, args.prompt_ocr)
@@ -392,7 +417,7 @@ def main() -> int:
             print(f"[mm] {i+1}/{len(frames)} @ {fr['t']:.1f}s: OCR text unchanged"
                   f" — dropped (visual change, no knowledge change)", file=sys.stderr)
             continue
-        captions.append({"start": fr["t"], "end": None, "text": text})
+        captions.append(_caption(fr, text, args.out_dir))
         prev_text = text
         preview = text.replace("\n", " ")[:60]
         print(f"[mm] {i+1}/{len(frames)} @ {fr['t']:.1f}s ({elapsed:.1f}s): {preview}",
@@ -408,10 +433,11 @@ def main() -> int:
     # intermediate, not recovered content. Content-level repair with no ASR
     # involvement, so silent videos are covered too. Bounded by extract's
     # --max-suspects cap.
-    appeals = mdata.get("suspects") or []
     if appeals and args.prompt_ocr:
         admitted = 0
         for s in appeals:
+            if any(c["start"] == s["t"] for c in captions):
+                continue
             f = Path(s["file"])
             if not f.is_file():
                 continue
@@ -439,7 +465,7 @@ def main() -> int:
             differs_next = next_kept is None or ocr_texts_differ(
                 next_kept["text"], text, args.ocr_dedup_threshold)
             if differs_prev and differs_next:
-                captions.append({"start": s["t"], "end": None, "text": text})
+                captions.append(_caption(s, text, args.out_dir))
                 admitted += 1
                 print(f"[mm] appeal ADMITTED @ {s['t']:.1f}s (dist {s.get('dist')}"
                       f" from anchor {s['anchor_t']:.1f}s): "
@@ -449,15 +475,15 @@ def main() -> int:
                        else "mirrors following slide")
                 print(f"[mm] appeal dismissed @ {s['t']:.1f}s — {why}",
                       file=sys.stderr)
-        captions.sort(key=lambda c: c["start"])
         print(f"[mm] appeals: {admitted}/{len(appeals)} admitted "
               f"(hash-gate collateral recovered)", file=sys.stderr)
 
     # Each kept caption runs until the next KEPT frame (covering dropped
-    # duplicates' time); the last one runs `interval` past the final sample.
+    # duplicates' time). The final caption covers the remaining video.
+    captions.sort(key=lambda c: c["start"])
     for i, c in enumerate(captions):
         c["end"] = captions[i + 1]["start"] if i + 1 < len(captions) \
-            else last_t + args.interval
+            else duration
     if dropped:
         print(f"[mm] OCR gate dropped {dropped} near-duplicate frame(s)", file=sys.stderr)
     if blank:

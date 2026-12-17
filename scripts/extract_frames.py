@@ -2,8 +2,8 @@
 """extract_frames.py — sample representative frames from a video.
 
 Two modes:
-  - interval (default): uniform `fps=1/interval` sampling. Timestamps are derived
-    from even spacing across the probed duration. Good for motion video.
+  - interval (default): uniform `fps=1/interval` sampling. Record source PTS
+    where available, with an explicit estimate on older FFmpeg builds.
   - dedup:               DENSE uniform sampling + perceptual-hash (dHash) dedup.
                          Samples at --dedup-fps (default 1fps), computes a
                          (--hash-size)^2-bit dHash per frame (default 8 -> 64
@@ -23,9 +23,10 @@ video), and its frame count is bounded by --max-frames so downstream VLM cost st
 predictable on any input. Timestamps stay accurate because fps sampling is uniform.
 
 Output: <out_dir>/frame_%06d.jpg  +  frames.json
-frames.json = {"video","mode","interval","fps","dedup_fps","dedup_hamming",
+frames.json = {"video","duration","mode","interval","fps","dedup_fps","dedup_hamming",
                "max_frames","count","frames":[{"file","t"}, ...]} so downstream
-scripts (mm_caption.py) can pair each image with its timestamp.
+scripts (mm_caption.py) can pair each image with its timestamp. Interval records
+also include "time_source" ("source_pts" or "estimated").
 
 Usage:
     python3 extract_frames.py --video in.mp4 --out-dir frames --interval 2.0
@@ -35,9 +36,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import subprocess
 import sys
+import tempfile
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -51,7 +55,10 @@ def ffprobe_duration(video: Path) -> float:
         ],
         capture_output=True, text=True, check=True,
     )
-    return float(r.stdout.strip())
+    duration = float(r.stdout.strip())
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Expected a finite, positive video duration")
+    return duration
 
 
 # --- dHash (no Pillow / image deps) ------------------------------------------
@@ -171,27 +178,57 @@ def cap_by_time(ts: list[float], max_frames: int, fps: float = 1.0,
             out.extend(c[round(j * step)] for j in range(k))
     return out
 
-def extract_interval(video: Path, out_dir: Path, interval: float, fps_filter: float | None) -> list[dict]:
-    """Uniform fps sampling. Timestamps = even spacing across probed duration."""
-    if fps_filter is not None:
-        filt = f"fps={fps_filter}"
-    else:
-        filt = f"fps={1.0 / interval}"
-    pattern = str(out_dir / "frame_%06d.jpg")
-    subprocess.run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(video),
-         "-vf", filt, "-q:v", "3", "-y", pattern],
-        check=True,
-    )
-    frames = sorted(out_dir.glob("frame_*.jpg"))
-    duration = ffprobe_duration(video)
-    n = len(frames)
-    # Even spacing across actual duration (more accurate than re-deriving from index*interval).
-    records = []
-    for i, f in enumerate(frames):
-        t = round(i * (duration / n), 3) if n else 0.0
-        records.append({"file": str(f), "t": t})
-    return records
+
+def _interval_times(stats: Path, count: int, fps: float, duration: float) -> tuple[list[float], str]:
+    """Use input timestamps, never the fps filter's renumbered output PTS."""
+    times = []
+    try:
+        for row in stats.read_text(encoding="ascii").splitlines():
+            index, pts, timebase = row.split()
+            scale = Fraction(timebase)
+            if scale <= 0:
+                raise ValueError
+            t = round(float(int(pts) * scale), 6)
+            # Upsampling can legitimately repeat a single input frame.
+            if int(index) != len(times) or not 0 <= t < duration or (times and t < times[-1]):
+                raise ValueError
+            times.append(t)
+        if len(times) == count:
+            return times, "source_pts"
+    except (OSError, ValueError, ZeroDivisionError, OverflowError):
+        pass
+    # Older FFmpeg builds lack -stats_mux_pre. The fps filter with default
+    # rounding picks the last input just before the middle of each interval.
+    print("[warn] missing or invalid FFmpeg source PTS; estimating interval timestamps",
+          file=sys.stderr)
+    times = [round(min((i + 0.5) / fps, max(0, duration - 0.001)), 6)
+             for i in range(count)]
+    return times, "estimated"
+
+
+def extract_interval(video: Path, out_dir: Path, interval: float, fps_filter: float | None,
+                     *, duration: float | None = None) -> list[dict]:
+    """Sample the same JPEGs and map each output packet to its source frame."""
+    fps = fps_filter if fps_filter is not None else 1.0 / interval
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(video),
+           "-vf", f"fps={fps}", "-q:v", "3"]
+    output = ["-y", str(out_dir / "frame_%06d.jpg")]
+    with tempfile.TemporaryDirectory(dir=out_dir) as td:
+        stats = Path(td) / "pts.txt"
+        flags = ["-stats_mux_pre", str(stats), "-stats_mux_pre_fmt", "{n} {ptsi} {tbi}"]
+        result = subprocess.run(cmd + flags + output, stderr=subprocess.PIPE)
+        if result.returncode:
+            if (b"stats_mux_pre" not in result.stderr
+                    and b"Invalid format directive" not in result.stderr):
+                print(result.stderr.decode(errors="replace"), file=sys.stderr)
+                result.check_returncode()
+            stats.unlink(missing_ok=True)
+            subprocess.run(cmd + output, check=True)
+        frames = sorted(out_dir.glob("frame_*.jpg"))
+        if duration is None:
+            duration = ffprobe_duration(video)
+        times, source = _interval_times(stats, len(frames), fps, duration)
+    return [{"file": str(f), "t": t, "time_source": source} for f, t in zip(frames, times)]
 
 
 def _iter_pgm_frames(pipe):
@@ -391,7 +428,6 @@ def extract_dedup(video: Path, out_dir: Path, fps: float, hamming: int,
     final-state treatment.
     """
     all_hashes = _hash_all_frames(video, fps, hash_size, hash_mode)
-    duration = ffprobe_duration(video)
     if not all_hashes:
         return []
     # frame i (0-based) at `fps` -> timestamp i/fps (fps sampling is uniform)
@@ -565,6 +601,7 @@ def main() -> int:
             return 2
         shutil.rmtree(args.out_dir)
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    duration = ffprobe_duration(args.video)
 
     if args.mode == "dedup":
         suspects: list[dict] = []
@@ -598,13 +635,15 @@ def main() -> int:
                   f"{args.max_suspects}) -> mm_caption will OCR-verify",
                   file=sys.stderr)
     else:
-        recs = extract_interval(args.video, args.out_dir, args.interval, args.fps)
+        recs = extract_interval(args.video, args.out_dir, args.interval, args.fps,
+                                duration=duration)
         sel = []
         print(f"[ok] extracted {len(recs)} frames -> {args.out_dir}", file=sys.stderr)
 
     manifest = args.out_dir / "frames.json"
     manifest.write_text(json.dumps(
         {"video": str(args.video.resolve()),
+         "duration": duration,
          "mode": args.mode,
          "interval": args.interval, "fps": args.fps,
          "dedup_fps": args.dedup_fps, "dedup_hamming": args.dedup_hamming,

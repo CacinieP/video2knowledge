@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Card diagnostics for a built corpus: is each card grounded, is its maths right?
 
-Both probes are **diagnostics**; this script always exits 0. It is not a gate:
+These probes are **diagnostics**; this script always exits 0. It is not a gate:
 the grounding score is penalised by legitimate formula answers, and arithmetic
 can only be checked where the model wrote the expression out.
 
@@ -16,6 +16,9 @@ can only be checked where the model wrote the expression out.
    decidable mechanically — and only where the expression is written out. A claim
    like "斐波那契第 50 个月 = 8462" has no expression, so it passes here even
    though it is wrong. Do not read this as coverage of correctness.
+
+3. Cross-source discrepancies appear separately in math_conflicts. They need
+   review against the board, even when the first two probes return nothing.
 
 Usage
     python3 card_grounding.py <corpus-root> [report.json]
@@ -133,6 +136,29 @@ def check_arithmetic(text: str) -> list[tuple[str, float, float]]:
     return bad
 
 
+def audit_artifacts(directory: Path, segments: list, captions: list,
+                    knowledge: str, pairs: list) -> dict:
+    """Recheck legacy documents and cards, even without a build-time report."""
+    from build_knowledge import _parse_qa_rows
+    from math_evidence import audit_math
+
+    # The independent OCR appendix is evidence, never a second model claim.
+    for heading in ("## 未匹配旁白的画面（OCR，待核验）",
+                    "## Frames without aligned narration (unverified OCR)"):
+        knowledge = knowledge.split(heading, 1)[0]
+    # Keep the CSV indices stable for diagnostics. Some documents were never
+    # exported to CSV, or contain additional questions withheld from export.
+    seen = set(map(tuple, pairs))
+    extra = [row[:2] for row in _parse_qa_rows(knowledge, "") if tuple(row[:2]) not in seen]
+    if not captions and (directory / "merged.json").is_file():
+        try:
+            merged = json.loads((directory / "merged.json").read_text(encoding="utf-8"))
+            if isinstance(merged, dict) and isinstance(merged.get("visual_blocks"), list):
+                captions = merged["visual_blocks"]
+        except (OSError, ValueError):
+            pass
+    return audit_math(segments, captions, knowledge, pairs + extra)
+
 
 def main() -> int:
     if len(sys.argv) < 2:
@@ -141,39 +167,40 @@ def main() -> int:
     root = Path(sys.argv[1])
     report_path = Path(sys.argv[2]) if len(sys.argv) > 2 else None
 
+    from merge_visual import load_segments
+
     rows = []
     for d in sorted(root.glob("*/*/")):
         subs, caps, cards = d / "subtitles.json", d / "captions.json", d / "cards.csv"
         if not cards.is_file():
             continue
-        src = ""
-        if subs.is_file():
-            src += "\n".join(s.get("text", "") for s in json.loads(
-                subs.read_text(encoding="utf-8")).get("segments", []))
-        if caps.is_file():
-            try:
-                src += "\n" + "\n".join(c.get("text", "") for c in json.loads(
-                    caps.read_text(encoding="utf-8")))
-            except ValueError:
-                pass
+        segments = load_segments(subs) if subs.is_file() else []
+        try:
+            captions = load_segments(caps) if caps.is_file() else []
+        except ValueError:
+            captions = []
+        src = "\n".join(s.get("text") or "" for s in segments + captions)
         src_grams = bigrams(src) | set(LAT.findall(src))
         src_nums = norm_numbers(src)
         name = f"{d.parent.name}/{d.name.split('--')[0]}"
         with cards.open(encoding="utf-8", newline="") as fh:
-            for r in csv.DictReader(fh):
-                q = (r.get("question") or "").strip()
-                a = (r.get("answer") or "").strip()
-                if not q:
-                    continue
-                grams = bigrams(a) | set(LAT.findall(a))
-                hit = len(grams & src_grams) / len(grams) if grams else 1.0
-                rows.append({
-                    "episode": name, "question": q, "answer": a,
-                    "bigram_hit": round(hit, 3),
-                    "ungrounded_numbers": sorted(n for n in norm_numbers(a)
-                                                 if n not in src_nums),
-                    "bad_arithmetic": check_arithmetic(f"{a} {q}"),
-                })
+            pairs = [((r.get("question") or "").strip(), (r.get("answer") or "").strip())
+                     for r in csv.DictReader(fh)]
+        doc = d / "knowledge.md"
+        knowledge = doc.read_text(encoding="utf-8") if doc.is_file() else ""
+        audit = audit_artifacts(d, segments, captions, knowledge, pairs)
+        for index, (q, a) in enumerate(pairs):
+            if not q:
+                continue
+            grams = bigrams(a) | set(LAT.findall(a))
+            hit = len(grams & src_grams) / len(grams) if grams else 1.0
+            rows.append({
+                "episode": name, "question": q, "answer": a,
+                "bigram_hit": round(hit, 3),
+                "ungrounded_numbers": sorted(n for n in norm_numbers(a) if n not in src_nums),
+                "bad_arithmetic": check_arithmetic(f"{a} {q}"),
+                "math_conflicts": [c for c in audit["conflicts"] if index in c["rows"]],
+            })
 
     print(f"cards={len(rows)}")
     buckets = Counter(min(int(r["bigram_hit"] * 10), 10) for r in rows)
@@ -183,6 +210,7 @@ def main() -> int:
     print(f"答案含源文本没有的数字: {len(num_bad)} 张（多数是模型自己算出来的）")
     arith = [r for r in rows if r["bad_arithmetic"]]
     print(f"算式可复核且算错: {len(arith)} 张")
+    print(f"数学证据冲突待核验: {sum(bool(r['math_conflicts']) for r in rows)} 张")
     for r in arith[:8]:
         expr, want, actual = r["bad_arithmetic"][0]
         print(f"    {r['episode'].split('/')[-1][:24]:26} {expr}  → 实际 {actual:g}")
