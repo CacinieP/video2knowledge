@@ -458,7 +458,10 @@ def build_sections(host: str, model: str | None, vlm_model: str | None,
     for i, fr in enumerate(keyframes):
         t0 = fr["t"]
         t1 = keyframes[i + 1]["t"] if i + 1 < n else float("inf")
-        window = [s for s in segs if t0 <= s["start"] < t1]
+        # The first sampled frame may occur several seconds into the clip.
+        # Keep the opening narration without moving the screenshot to t=0.
+        start = t0 if i else 0.0
+        window = [s for s in segs if start <= s["start"] < t1]
         narration = "\n".join(f"[{fmt_mmss(s['start'])}] {s['text'].strip()}"
                               for s in window if s.get("text", "").strip())
         items.append((i, fr, t0, window, narration))

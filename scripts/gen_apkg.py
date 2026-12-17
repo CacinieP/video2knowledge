@@ -82,10 +82,21 @@ def main() -> int:
         return 2
 
     deck = deck_for(args.deck)
+    # A knowledge-only rebuild can flag an answer while a previous cards.csv
+    # still exists. Never use saved row positions after a CSV reorder/edit.
+    review = args.csv.with_name("math_review.json")
+    held = set()
+    if args.csv.name == "cards.csv" and review.is_file():
+        data = json.loads(review.read_text(encoding="utf-8"))
+        held = {(c["question"], c["answer"]) for c in data.get("blocked_cards", [])}
     n = 0
-    with args.csv.open(encoding="utf-8") as f:
+    with args.csv.open(encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
+            if ((row.get("question") or "").strip(), (row.get("answer") or "").strip()) in held:
+                print(f"[warn] withheld pending math review at CSV line {reader.line_num}",
+                      file=sys.stderr)
+                continue
             # `tags` is both a field (kept for the CSV round-trip) and a real Anki
             # tag, so a marking like 待核对 is visible in the browser instead of
             # being invisible inside a field the card template never shows.

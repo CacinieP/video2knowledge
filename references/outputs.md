@@ -103,7 +103,8 @@ The gate checks speech and optional visual captions (`captions.json`) against
 must point **before** the end of the media. Total minutes can exceed 59.
 
 The gate first reads the episode's `source.json` (`format.duration` from ffprobe),
-then tries ffprobe on the local video named in `frames/frames.json`. Otherwise
+then the duration saved in `frames/frames.json`, then tries ffprobe on the
+local video named in that manifest. Otherwise
 it uses the declared `subtitles.json` duration unless `asr_engine.txt` identifies
 FunASR, which records the last utterance's end. For a standalone FunASR build,
 save the original media duration alongside the subtitles before verifying:
@@ -117,3 +118,40 @@ Each `timing` entry gives the duration, its source and individual issues with
 one-based subtitle indices or Markdown lines and columns. A missing duration
 alone leaves the exit code unchanged. Require both `passed` and an empty
 `unverified_duration` list to confirm full time-bound coverage.
+
+In interval mode each frame's `time_source` identifies the input presentation
+timestamp (`source_pts`) or an estimate (`estimated`) when the installed FFmpeg
+cannot map output images to valid input timestamps. Dedup mode keeps its existing
+sampling clock. After OCR and recovery, the last retained caption ends at the
+media duration. Its `frame_file` identifies the image relative to the captions
+directory, including candidates recovered from the dedup pass.
+
+### Review board evidence and cards
+
+After alignment, `segments[].visual_index` points into `visual_blocks` (zero-based).
+Blocks with `matched: false` appear separately in the knowledge document with
+their own times and unverified OCR. Keep the frame directory with the run so
+Markdown and HTML links to original images continue to work. Older outputs
+without a frame path require a unique exact timestamp in the frame manifest.
+
+When explicit math claims are present, `build_knowledge.py` writes
+`math_review.json`. It records evidence by source, question, condition and role,
+conflicts with frame times, zero-based indices in the original QA list
+(`blocked_rows`) and withheld question/answer pairs (`blocked_cards`). Keep
+this file private with the source material. Disputed answers are marked for
+review in the document and omitted from the CSV. When exporting `cards.csv`,
+`gen_apkg.py` also skips exact withheld pairs from the adjacent review file.
+
+`verify_corpus.py` fails on `math_conflict`, including pending reviews after
+cards have been withheld. The report's `card_rows` are one-based data rows
+in the current CSV, excluding the header. For per-card diagnostics run
+`python3 scripts/card_grounding.py CORPUS_ROOT cards-report.json` and inspect
+`math_conflicts`. Check the original image and narration, correct the evidence
+or answer, rebuild the document and cards together, then rerun verification.
+
+These rules cover simple numeric and linear equalities, selected structural
+changes (signs, indices, complements and matrix order), explicit option marks
+and some conditional statements. Without exercise labels, claims can share
+a scope until a question boundary is recognized. Ambiguous unlabelled claims
+among multiple numbered exercises can be skipped. A clean report cannot
+establish mathematical correctness or OCR accuracy.

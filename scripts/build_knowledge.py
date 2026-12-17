@@ -28,7 +28,9 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections import Counter
 from pathlib import Path
 
 DEFAULT_TEMPLATE = Path(__file__).resolve().parent.parent / "assets" / "default-template.md"
@@ -81,9 +83,61 @@ def fmt_mmss(sec: float) -> str:
     return f"{m:02d}:{s:02d}"
 
 
+def _legacy_frames(path: Path) -> dict[float, str | None]:
+    """Only a unique exact timestamp can recover a pre-anchor frame identity."""
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(manifest, dict):
+        return {}
+    by_time = {}
+    for group in ("frames", "suspects"):
+        rows = manifest.get(group)
+        if not isinstance(rows, list):
+            continue
+        for f in rows:
+            if not isinstance(f, dict) or not isinstance(f.get("file"), str):
+                continue
+            t = f.get("t")
+            if isinstance(t, (int, float)):
+                by_time[t] = Path(f["file"]).name if t not in by_time else None
+    return by_time
+
+
 def load_merged(path: Path) -> dict:
-    """Load merged.json from merge_visual.py: {segments:[{start,end,text,visual}], ...}."""
-    return json.loads(path.read_text(encoding="utf-8"))
+    """Resolve frame paths relative to merged.json, including pre-anchor runs."""
+    merged = json.loads(path.read_text(encoding="utf-8"))
+    blocks = merged.get("visual_blocks", [])
+    if not blocks:
+        return merged
+    base = path.parent
+    if merged.get("visual_source"):
+        source = Path(merged["visual_source"])
+        # Source paths may be absolute, relative to merged.json, or relative
+        # to the original merge command's working directory.
+        for candidate in ((path.parent / source).parent, source.parent):
+            if (candidate / "frames").is_dir():
+                base = candidate
+                break
+    from media_time import media_duration
+    duration, _ = media_duration(base, None)
+    if duration is not None:
+        merged["duration"] = duration
+    by_time = {}
+    if any(not b.get("frame_file") for b in blocks):
+        by_time = _legacy_frames(base / "frames" / "frames.json")
+    for b in blocks:
+        name = b.pop("frame_file", None)
+        if not name:
+            filename = by_time.get(b.get("start"))
+            name = f"frames/{filename}" if filename else None
+        if isinstance(name, str) and re.fullmatch(r"frames/(?:frame|suspect)_\d+\.jpg", name):
+            try:
+                b["frame_file"] = Path(os.path.relpath(base / name, path.parent)).as_posix()
+            except ValueError:  # different Windows drives
+                pass
+    return merged
 
 
 def build_interleaved_text(segs: list[dict]) -> str:
@@ -764,7 +818,8 @@ def _parse_qa_pairs(lines: list[str]) -> list[tuple[str, str]]:
     deduped and capped as PAIRS, by question text."""
     pairs, cur_q, cur_a = [], None, None
     for ln in lines:
-        s = ln.strip()
+        s = re.sub(r"^[-*]\s+(?=[QqAa][:：])", "", ln.strip())
+        s = re.sub(r"^([QqAa])：", r"\1:", s)
         low = s.lower()
         if low.startswith("q:"):
             if cur_q is not None:
@@ -1286,6 +1341,56 @@ def knowledge_doc_status(analysis: dict, n_segments: int,
 
 # --- rendering ---------------------------------------------------------------
 
+def frame_link(block: dict, merged_path: Path, out_dir: Path, lang: str = "zh") -> str:
+    """Produce portable local links only for actual extractor frames."""
+    name = block.get("frame_file")
+    if not isinstance(name, str) or Path(name).is_absolute():
+        return ""
+    image = merged_path.parent / name
+    if image.parent.name != "frames" or not re.fullmatch(r"(?:frame|suspect)_\d+\.jpg", image.name):
+        return ""
+    if not image.is_file():
+        return ""
+    try:
+        rel = Path(os.path.relpath(image, out_dir)).as_posix()
+    except ValueError:
+        return ""
+    label = "原帧" if lang == "zh" else "Frame"
+    return f"[{label}]({urllib.parse.quote(rel)})"
+
+
+def unmatched_visual_section(merged: dict, merged_path: Path, out_dir: Path,
+                             lang: str = "zh") -> str:
+    """Keep unspoken evidence separate from summaries, prompts and cards."""
+    blocks = merged.get("visual_blocks", [])
+    if merged.get("used_visual") == len(blocks):
+        return ""
+    # Legacy merges recorded the attached text only. If two slides have the
+    # same OCR we cannot decide which one was shown, so retain both anchors.
+    attached = {s.get("visual") for s in merged.get("segments", []) if s.get("visual")}
+    counts = Counter(b.get("text") for b in blocks)
+    lines = []
+    for b in blocks:
+        raw = b.get("text", "")
+        if b.get("matched", raw in attached and counts[raw] == 1):
+            continue
+        text = strip_degenerate_visual(raw)
+        link = frame_link(b, merged_path, out_dir, lang)
+        if not text and not link:
+            continue
+        start = b.get("start", b.get("t"))
+        stamp = f"[{fmt_mmss(start)}]" if start is not None else ""
+        if stamp or link:
+            lines.append(f"- {stamp} {link}".rstrip())
+        lines.extend("> " + line for line in text.splitlines())
+        lines.append("")
+    if not lines:
+        return ""
+    heading = ("未匹配旁白的画面（OCR，待核验）" if lang == "zh" else
+               "Frames without aligned narration (unverified OCR)")
+    return "\n\n## " + heading + "\n\n" + "\n".join(lines)
+
+
 def render_template(template_path: Path, ctx: dict) -> str:
     tpl = template_path.read_text(encoding="utf-8")
     for k, v in ctx.items():
@@ -1310,6 +1415,10 @@ def md_to_self_html(md: str, title: str) -> str:
     in_ul = False
     for ln in lines:
         s = html.escape(ln)
+        # Only link generated local frame paths. Leave arbitrary Markdown
+        # URLs from OCR or model text inert.
+        s = re.sub(r"\[(原帧|Frame)\]\(((?:[\w.%~-]+/)*frames/(?:frame|suspect)_\d+\.jpg)\)",
+                   r'<a href="\2">\1</a>', s)
         if re.match(r"^#{1,6} ", s):
             if in_ul:
                 out.append("</ul>"); in_ul = False
@@ -1322,10 +1431,10 @@ def md_to_self_html(md: str, title: str) -> str:
             cell = re.sub(r"\[(\d{2}:\d{2})\]",
                           r"[<a class='ts' href='#t-\1'>\1</a>]", s[2:])
             out.append(f"<li>{cell}</li>")
-        elif s.startswith("> "):
+        elif ln.startswith("> "):
             if in_ul:
                 out.append("</ul>"); in_ul = False
-            out.append(f"<blockquote>{s[2:]}</blockquote>")
+            out.append(f"<blockquote>{html.escape(ln[2:])}</blockquote>")
         elif s.strip() == "":
             if in_ul:
                 out.append("</ul>"); in_ul = False
@@ -1409,18 +1518,51 @@ def _parse_qa_rows(qa, source: str) -> list[list[str]]:
         return rows
     if not isinstance(qa, str):
         return rows
-    cur_q, cur_a = None, None
-    for ln in qa.splitlines():
-        s = ln.strip()
-        if s.lower().startswith("q:"):
-            if cur_q is not None:
-                rows.append([cur_q, (cur_a or "").strip(), "", "", source])
-            cur_q, cur_a = s[2:].strip(), None
-        elif s.lower().startswith("a:"):
-            cur_a = s[2:].strip()
-    if cur_q is not None:
-        rows.append([cur_q, (cur_a or "").strip(), "", "", source])
+    for q, a in _parse_qa_pairs(qa.splitlines()):
+        # The heuristic fallback is a status message, never a study card.
+        if q != "(启用本地模型自动生成问答)":
+            rows.append([q, a, "", "", source])
     return rows
+
+
+def review_math(segs: list[dict], blocks: list[dict], ctx: dict, parsed: list[list[str]],
+                source_path: Path, out_dir: Path, lang: str) -> tuple[str, set[int]]:
+    """Check independent evidence before dedup or template selection can hide it."""
+    from math_evidence import audit_math
+
+    claims = "\n".join(ctx[k] for k in ("summary", "bullets", "timeline", "visual_timeline",
+                                        "key_points", "glossary"))
+    review = audit_math(segs, blocks, claims, parsed)
+    blocked = set(review["blocked_rows"])
+    review["blocked_cards"] = [{"question": q, "answer": a} for i, (q, a, *_) in
+                               enumerate(parsed) if i in blocked]
+    path = out_dir / "math_review.json"
+    if review["evidence"] or path.exists():
+        # A clean rebuild must clear any previous hold, including a CSV-only rerun.
+        path.write_text(json.dumps(review, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not review["conflicts"]:
+        return "", blocked
+
+    print(f"[warn] {len(review['conflicts'])} math conflict(s), "
+          f"{len(blocked)} card(s) withheld; see {path}", file=sys.stderr)
+    zh = lang == "zh"
+    if blocked:
+        hold = "待核验，已暂停制卡。" if zh else "Pending review. Card withheld."
+        ctx["qa"] = "\n".join(f"Q: {q}\nA: {hold if i in blocked else a}"
+                              for i, (q, a, *_) in enumerate(parsed))
+    lines = ["## 公式与答案待核验" if zh else "## Math claims pending review",
+             "以下结论存在冲突，请回查原始证据。" if zh else
+             "Check the original evidence before using these claims."]
+    for item in review["conflicts"]:
+        label = " · ".join(filter(None, (item["question"], item["condition"], item["target"])))
+        # Only link the frames involved in this discrepancy. Never substitute
+        # an adjacent exercise for a missing image.
+        frames = [b for b in blocks if b.get("start") in item["frame_times"]]
+        links = [f"[{fmt_mmss(b['start'])}] {frame_link(b, source_path, out_dir, lang)}".strip()
+                 for b in frames]
+        values = " / ".join(item["values"])
+        lines.append(" ".join([f"- {label}（{values}）", *links]))
+    return "\n".join(lines) + "\n\n", blocked
 
 
 def main() -> int:
@@ -1521,7 +1663,9 @@ def main() -> int:
         char_limit = args.char_limit or 0
 
     title = args.title or args.subtitles.stem.replace("_", " ")
-    duration = segs[-1]["end"] if segs else 0.0
+    duration = merged_data.get("duration") if merged_data else None
+    if duration is None:
+        duration = segs[-1]["end"] if segs else 0.0
 
     # Zero recognised speech: a piano-only demo, a silent screen recording, a
     # music bed. Calling the LLM here is actively harmful — a small model handed
@@ -1613,6 +1757,11 @@ def main() -> int:
                + (" +merged" if args.merged else ""),
     }
 
+    parsed = _parse_qa_rows(analysis["qa"], source)
+    blocks = merged_data.get("visual_blocks", []) if merged_data else []
+    visual_only = not merged_data and args.subtitles.name == "captions.json"
+    notice, blocked = review_math([] if visual_only else segs, segs if visual_only else blocks,
+                                  ctx, parsed, args.merged or args.subtitles, args.out_dir, args.lang)
     want = {"knowledge", "html", "csv"} if args.format == "all" else {args.format}
     if args.format == "all":  # office/print exports are opt-out by absence of lib
         try:
@@ -1630,6 +1779,12 @@ def main() -> int:
 
     if "knowledge" in want or "html" in want or "docx" in want or "pdf" in want:
         md = render_template(args.template, ctx)
+        if notice:
+            title_line, _, body = md.partition("\n")
+            md = (title_line + "\n\n" + notice + body if title_line.startswith("# ")
+                  else notice + md)
+        if merged_data:
+            md += unmatched_visual_section(merged_data, args.merged, args.out_dir, args.lang)
         md_path = args.out_dir / "knowledge.md"
         md_path.write_text(md, encoding="utf-8")
         print(f"[ok] knowledge doc -> {md_path}")
@@ -1655,8 +1810,7 @@ def main() -> int:
         print(f"[ok] pdf -> {p}")
 
     if "csv" in want or "all" in want:
-        parsed = _parse_qa_rows(analysis["qa"], source)
-        rows, dropped = _dedup_cards(parsed)
+        rows, dropped = _dedup_cards([r for i, r in enumerate(parsed) if i not in blocked])
         csv_path = args.out_dir / "cards.csv"
         with csv_path.open("w", encoding="utf-8", newline="") as f:
             w = csv.writer(f)

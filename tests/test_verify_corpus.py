@@ -229,7 +229,7 @@ def test_local_video_probe_overrides_asr_and_handles_unavailable_ffprobe(tmp_pat
         assert cmd[0] == "ffprobe" and cmd[-1] == str(video)
         return subprocess.CompletedProcess(cmd, 0, stdout="6.99\n")
 
-    monkeypatch.setattr(vc.subprocess, "run", probe)
+    monkeypatch.setattr(subprocess, "run", probe)
     data = _verify(tmp_path, monkeypatch, 1)
     assert data["timing"]["ch/ep"]["duration_source"] == "ffprobe"
     assert data["fails"]["knowledge_timestamp"] == ["ch/ep"]
@@ -237,11 +237,22 @@ def test_local_video_probe_overrides_asr_and_handles_unavailable_ffprobe(tmp_pat
     def missing(*args, **kwargs):
         raise FileNotFoundError()
 
-    monkeypatch.setattr(vc.subprocess, "run", missing)
+    monkeypatch.setattr(subprocess, "run", missing)
     data = _verify(tmp_path, monkeypatch, 0)
     assert data["timing"]["ch/ep"]["duration_source"] == "subtitles.json"
     (d / "asr_engine.txt").write_bytes(b"\xff")
     assert _verify(tmp_path, monkeypatch, 0)["unverified_duration"] == ["ch/ep"]
+
+
+def test_frame_manifest_duration_survives_a_moved_video(tmp_path, monkeypatch):
+    d = _episode(tmp_path, "ch/ep", knowledge="[00:07] [00:08]")
+    (d / "asr_engine.txt").write_text("funasr: paraformer-zh")
+    (d / "frames").mkdir()
+    (d / "frames/frames.json").write_text('{"duration":7.5,"frames":[]}')
+    report = _verify(tmp_path, monkeypatch, 1)
+    info = report["timing"]["ch/ep"]
+    assert info["duration_source"] == "frames/frames.json"
+    assert [issue["seconds"] for issue in info["issues"]] == [8]
 
 
 def test_invalid_clock_fields_fail_even_without_a_duration(tmp_path, monkeypatch):
