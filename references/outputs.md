@@ -93,3 +93,27 @@ Report: complete/partial/blocked; artifact paths/links; selected route and actua
 models/backends; local/cloud destination and data; missing outputs/degradation;
 exact resume command when needed. Read [batch-resume.md](batch-resume.md) for
 checkpoint hashes versus the optional readable audit manifest.
+
+### Check timestamps in a corpus
+
+Run `python3 scripts/verify_corpus.py CORPUS_ROOT report.json` from the repository
+root. Choose the root so each episode has `CORPUS_ROOT/*/*/subtitles.json`.
+The gate checks speech and optional visual captions (`captions.json`) against
+`0 <= start < end <= duration`. Each `[mm:ss]` or `[h:mm:ss]` in `knowledge.md`
+must point **before** the end of the media. Total minutes can exceed 59.
+
+The gate first reads the episode's `source.json` (`format.duration` from ffprobe),
+then tries ffprobe on the local video named in `frames/frames.json`. Otherwise
+it uses the declared `subtitles.json` duration unless `asr_engine.txt` identifies
+FunASR, which records the last utterance's end. For a standalone FunASR build,
+save the original media duration alongside the subtitles before verifying:
+
+```bash
+ffprobe -v error -show_entries format=duration -of json "$VIDEO" > "$OUT/source.json"
+```
+
+Exit 1 indicates a failed check. The report groups failing episodes in `fails`.
+Each `timing` entry gives the duration, its source and individual issues with
+one-based subtitle indices or Markdown lines and columns. A missing duration
+alone leaves the exit code unchanged. Require both `passed` and an empty
+`unverified_duration` list to confirm full time-bound coverage.

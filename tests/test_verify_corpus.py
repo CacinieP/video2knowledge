@@ -7,6 +7,7 @@ defect each and assert the gate rejects them.
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -118,3 +119,143 @@ def test_the_report_records_what_failed(tmp_path, monkeypatch):
     data = json.loads(report.read_text(encoding="utf-8"))
     assert data["passed"] is False
     assert data["fails"]["skeleton"] == ["chap/1_1_ep"]
+
+
+def _verify(tmp_path, monkeypatch, expected):
+    report = tmp_path / "report.json"
+    assert _run(monkeypatch, tmp_path, [str(report)]) == expected
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["passed"] is (expected == 0)
+    return data
+
+
+def test_issue_38_reports_inverted_caption_and_bad_citation_independently(tmp_path, monkeypatch):
+    d = _episode(tmp_path, "demo/one", knowledge="## 时间轴\n- [00:35] u = 3\n")
+    (d / "subtitles.json").write_text(json.dumps({
+        "duration": 20, "segments": [{"start": 0, "end": 20, "text": "3u = -9"}]
+    }))
+    (d / "captions.json").write_text(json.dumps([
+        {"start": 0, "end": 18}, {"start": 18, "end": 2}
+    ]))
+    data = _verify(tmp_path, monkeypatch, 1)
+    assert data["fails"]["subtitle_interval"] == []
+    assert data["fails"]["caption_interval"] == ["demo/one"]
+    assert data["fails"]["knowledge_timestamp"] == ["demo/one"]
+    issues = data["timing"]["demo/one"]["issues"]
+    assert [(i["file"], i.get("index"), i.get("line")) for i in issues] == [
+        ("captions.json", 2, None), ("knowledge.md", None, 2)]
+    assert issues[1]["seconds"] == 35
+
+
+def test_every_occurrence_counts_but_each_episode_is_listed_once(tmp_path, monkeypatch, capsys):
+    # Synthetic distribution of #38. Include repeat mentions on the same line,
+    # outside the timeline, and both of the project's long lecture formats.
+    for n, count in enumerate([5, 0, 9, 0, 0, 0, 0, 0]):
+        d = _episode(tmp_path, f"course/{n}", knowledge=(
+            "## 时间轴\n- [0:00] [100:00] [01:40:00] [参考] 123:45\n"
+            "## 问答\n" + "[1:40:01] " * count))
+        (d / "source.json").write_text('{"format":{"duration":"6000.25"}}')
+    data = _verify(tmp_path, monkeypatch, 1)
+    assert data["fails"]["knowledge_timestamp"] == ["course/0", "course/2"]
+    assert data["stats"]["knowledge_timestamps"] == 38
+    assert data["stats"]["invalid_knowledge_timestamps"] == 14
+    assert "14 处" in capsys.readouterr().out
+    hits = data["timing"]["course/2"]["issues"]
+    assert len(hits) == 9
+    assert all(i["line"] == 4 and i["seconds"] == 6001 for i in hits)
+    assert len({i["column"] for i in hits}) == 9
+
+
+def test_source_duration_takes_priority_and_end_is_exclusive_for_points(tmp_path, monkeypatch):
+    d = _episode(tmp_path, "ch/ep", knowledge="[00:00] [00:19] [00:20]")
+    (d / "source.json").write_text('{"format":{"duration":"20.0"}}')
+    (d / "subtitles.json").write_text('{"duration":30,"segments":[{"start":0,"end":20}]}')
+    (d / "captions.json").write_text('{"captions":[{"start":0,"end":20}]}')
+    data = _verify(tmp_path, monkeypatch, 1)
+    assert [i["seconds"] for i in data["timing"]["ch/ep"]["issues"]] == [20]
+    (d / "knowledge.md").write_text("[00:00] [00:19]")
+    assert not _verify(tmp_path, monkeypatch, 0)["timing"]["ch/ep"]["issues"]
+
+
+@pytest.mark.parametrize("start,end", [
+    (-0.01, 1), (3, 3), (4, 3), (1, 5.001), (None, 1), (False, 1),
+    (0, float("nan")), (0, float("inf")), ("x", 1)
+])
+def test_invalid_asr_and_visual_intervals(tmp_path, monkeypatch, start, end):
+    d = _episode(tmp_path, "ch/ep")
+    rows = [{"start": start, "end": end}]
+    (d / "subtitles.json").write_text(json.dumps({"segments": rows, "duration": 5}))
+    (d / "captions.json").write_text(json.dumps({"segments": rows}))
+    data = _verify(tmp_path, monkeypatch, 1)
+    assert data["fails"]["subtitle_interval"] == data["fails"]["caption_interval"] == ["ch/ep"]
+    assert data["stats"]["segs"] == 1
+    json.dumps(data, allow_nan=False)
+
+
+@pytest.mark.parametrize("duration", [None, 0, -1, True, "N/A", "Infinity", "NaN"])
+def test_no_usable_duration_is_explicit_and_last_segment_is_not_a_bound(
+        tmp_path, monkeypatch, capsys, duration):
+    d = _episode(tmp_path, "ch/ep", knowledge="[01:23]")
+    sub = {"segments": [{"start": 0, "end": 1}]}
+    if duration is not None:
+        sub["duration"] = duration
+    (d / "subtitles.json").write_text(json.dumps(sub))
+    data = _verify(tmp_path, monkeypatch, 0)
+    assert data["unverified_duration"] == ["ch/ep"]
+    assert "未核验" in capsys.readouterr().out
+    assert not data["fails"]["knowledge_timestamp"]
+    (d / "captions.json").write_text('[{"start":18,"end":2}]')
+    assert _verify(tmp_path, monkeypatch, 1)["fails"]["caption_interval"] == ["ch/ep"]
+
+
+def test_funasr_speech_end_is_not_media_duration(tmp_path, monkeypatch):
+    d = _episode(tmp_path, "ch/ep", knowledge="[00:07]")
+    (d / "subtitles.json").write_text('{"duration":5,"segments":[{"start":0,"end":5}]}')
+    (d / "asr_engine.txt").write_text("funasr: paraformer-zh + fsmn-vad + ct-punc")
+    assert _verify(tmp_path, monkeypatch, 0)["unverified_duration"] == ["ch/ep"]
+    (d / "source.json").write_text('{"format":{"duration":"7.4"}}')
+    assert not _verify(tmp_path, monkeypatch, 0)["unverified_duration"]
+
+
+def test_local_video_probe_overrides_asr_and_handles_unavailable_ffprobe(tmp_path, monkeypatch):
+    d = _episode(tmp_path, "ch/ep", knowledge="[00:07]")
+    video = tmp_path / "my clip.mp4"
+    video.touch()
+    (d / "frames").mkdir()
+    (d / "frames/frames.json").write_text(json.dumps({"video": str(video)}))
+    (d / "subtitles.json").write_text('{"duration":10,"segments":[{"start":0,"end":4}]}')
+
+    def probe(cmd, **kwargs):
+        assert cmd[0] == "ffprobe" and cmd[-1] == str(video)
+        return subprocess.CompletedProcess(cmd, 0, stdout="6.99\n")
+
+    monkeypatch.setattr(vc.subprocess, "run", probe)
+    data = _verify(tmp_path, monkeypatch, 1)
+    assert data["timing"]["ch/ep"]["duration_source"] == "ffprobe"
+    assert data["fails"]["knowledge_timestamp"] == ["ch/ep"]
+
+    def missing(*args, **kwargs):
+        raise FileNotFoundError()
+
+    monkeypatch.setattr(vc.subprocess, "run", missing)
+    data = _verify(tmp_path, monkeypatch, 0)
+    assert data["timing"]["ch/ep"]["duration_source"] == "subtitles.json"
+    (d / "asr_engine.txt").write_bytes(b"\xff")
+    assert _verify(tmp_path, monkeypatch, 0)["unverified_duration"] == ["ch/ep"]
+
+
+def test_invalid_clock_fields_fail_even_without_a_duration(tmp_path, monkeypatch):
+    _episode(tmp_path, "ch/ep", knowledge="[-00:01] [00:60] [01:60:00] [60:00]")
+    data = _verify(tmp_path, monkeypatch, 1)
+    assert [i["timestamp"] for i in data["timing"]["ch/ep"]["issues"]] == [
+        "[-00:01]", "[00:60]", "[01:60:00]"]
+
+
+def test_broken_input_cannot_hide_other_timing_errors(tmp_path, monkeypatch):
+    d = _episode(tmp_path, "ch/ep", knowledge="[00:30]")
+    (d / "source.json").write_text('{"format":{"duration":"10"}}')
+    (d / "subtitles.json").write_text("{")
+    (d / "captions.json").write_text('[null, {"text":"| 列 | 列 |"}]')
+    data = _verify(tmp_path, monkeypatch, 1)
+    for key in ("skeleton", "subtitle_interval", "caption_interval", "knowledge_timestamp"):
+        assert data["fails"][key] == ["ch/ep"]

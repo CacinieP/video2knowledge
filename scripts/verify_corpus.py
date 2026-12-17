@@ -17,12 +17,16 @@ with a different language or subject needs its own spec, otherwise the word
 lists below either miss everything or flag legitimate content. A spec is JSON
 with any subset of the keys printed by `--list-defaults`.
 
-Exit code 0 = every hard check passed, 1 = at least one failed.
+Exit code 0 = every hard check passed, 1 = at least one failed. Episodes
+without a usable duration are listed in unverified_duration: the upper bound
+could not be checked, but negative or inverted intervals still fail.
 """
 from __future__ import annotations
 
 import json
+import math
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -49,6 +53,12 @@ DEFAULTS = {
     "merge_note": ["画面归属可能错位", "词面重叠极低"],
 }
 
+TIME_CHECKS = [
+    ("语音字幕区间无效或越界", "subtitle_interval"),
+    ("视觉字幕区间无效或越界", "caption_interval"),
+    ("知识稿时间引用无效或越界", "knowledge_timestamp"),
+]
+
 HARD = [
     ("画面描述里出现域外词汇", "domain_leak"),
     ("画面描述里出现提示词菜单原文", "prompt_menu"),
@@ -59,9 +69,107 @@ HARD = [
     ("要点速览同一句换个时间戳重复", "bullet_dup"),
     ("画面要点里出现裸长小数（数字解码环）", "decimal_noise"),
     ("知识/卡片里出现工具告警文字（画面归属…）", "merge_note"),
+    *TIME_CHECKS,
 ]
 
 BARE_LONG_DECIMAL = re.compile(r"^\s*-\s*\[\d\d:\d\d\]\s*\d+\.\d{6,}\s*$")
+# fmt_mmss uses unbounded total minutes. Some models instead emit H:MM:SS.
+TIMESTAMP = re.compile(r"\[(-?)(?:(\d+):)?(\d+):(\d{2})\]")
+
+
+def read_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def finite_seconds(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return seconds if math.isfinite(seconds) else None
+
+
+def media_duration(d: Path, subtitles) -> tuple[float | None, str | None]:
+    """Prefer ffprobe metadata, then the original local video in a batch build."""
+    source = read_json(d / "source.json")
+    if isinstance(source, dict):
+        meta = source.get("format", source)
+        duration = finite_seconds(meta.get("duration")) if isinstance(meta, dict) else None
+        if duration is not None and duration > 0:
+            return duration, "source.json"
+
+    frames = read_json(d / "frames" / "frames.json")
+    video = frames.get("video") if isinstance(frames, dict) else None
+    if isinstance(video, str) and Path(video).is_absolute() and Path(video).is_file():
+        try:
+            result = subprocess.run(
+                ["ffprobe", "-v", "error", "-protocol_whitelist", "file",
+                 "-show_entries", "format=duration", "-of", "csv=p=0", video],
+                capture_output=True, text=True, check=True, timeout=10)
+            duration = finite_seconds(result.stdout)
+            if duration is not None and duration > 0:
+                return duration, "ffprobe"
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass  # A copied corpus may have no usable source video or ffprobe.
+
+    # FunASR writes the end of the last utterance into duration. Silence
+    # after that point can still contain valid visual evidence.
+    engine = d / "asr_engine.txt"
+    try:
+        if engine.is_file() and engine.read_text(encoding="utf-8").startswith("funasr:"):
+            return None, None
+    except (OSError, UnicodeError):
+        return None, None
+    if isinstance(subtitles, dict):
+        duration = finite_seconds(subtitles.get("duration"))
+        if duration is not None and duration > 0:
+            return duration, "subtitles.json"
+    return None, None
+
+
+def check_intervals(data, filename: str, duration: float | None) -> tuple[list, list[dict]]:
+    """Return the rows for existing content checks, plus one issue per bad row."""
+    rows = data.get("segments", data.get("captions")) if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        return [], [{"file": filename, "reason": "invalid_segment_list"}]
+    issues = []
+    for index, row in enumerate(rows, 1):
+        start = finite_seconds(row.get("start")) if isinstance(row, dict) else None
+        end = finite_seconds(row.get("end")) if isinstance(row, dict) else None
+        if start is None or end is None or not 0 <= start < end:
+            reason = "invalid_interval"
+        elif duration is not None and end > duration:
+            reason = "past_end"
+        else:
+            continue
+        issues.append({"file": filename, "index": index, "start": start,
+                       "end": end, "reason": reason})
+    return rows, issues
+
+
+def check_references(knowledge: str, duration: float | None) -> tuple[int, list[dict]]:
+    """Point references must seek to a frame before EOF, even inline in prose."""
+    count, issues = 0, []
+    for line_no, line in enumerate(knowledge.splitlines(), 1):
+        for match in TIMESTAMP.finditer(line):
+            count += 1
+            sign, hours, minutes, seconds = match.groups()
+            m, s = int(minutes), int(seconds)
+            t = int(hours or 0) * 3600 + m * 60 + s
+            if sign or s >= 60 or (hours and m >= 60):
+                reason = "invalid_timestamp"
+            elif duration is not None and t >= duration:
+                reason = "past_end"
+            else:
+                continue
+            issues.append({"file": "knowledge.md", "line": line_no, "column": match.start() + 1,
+                           "timestamp": match[0], "seconds": -t if sign else t, "reason": reason})
+    return count, issues
 
 
 def load_spec(path: str | None) -> dict:
@@ -130,9 +238,12 @@ def main() -> int:
         print(f"[FAIL] 在 {root} 下没有找到任何一集（没有 */*/subtitles.json）")
         return 1
     fails: dict[str, list[str]] = {k: [] for _, k in HARD}
+    timing = {}
+    unverified_duration = []
     stats = {"episodes": len(eps), "done": 0, "cards": 0, "segs": 0,
              "nodes": 0, "nodes_with_pic": 0, "bullets": 0, "visual_lines": 0,
-             "empty_visual_sections": 0}
+             "empty_visual_sections": 0, "knowledge_timestamps": 0,
+             "invalid_knowledge_timestamps": 0}
 
     for d in eps:
         name = f"{d.parent.name}/{d.name.split('--')[0]}"
@@ -141,14 +252,29 @@ def main() -> int:
         knowledge = km_f.read_text(encoding="utf-8", errors="ignore") if km_f.is_file() else ""
         notes = notes_f.read_text(encoding="utf-8", errors="ignore") if notes_f.is_file() else ""
 
-        if caps_f.is_file():
-            try:
-                caps = json.loads(caps_f.read_text(encoding="utf-8"))
-            except ValueError:
-                caps = []
-            if any(any(s in ln for s in spec["skeleton"])
-                   for c in caps for ln in (c.get("text") or "").splitlines()):
-                fails["skeleton"].append(name)
+        episode = d.relative_to(root).as_posix()
+        subtitles = read_json(d / "subtitles.json")
+        duration, source = media_duration(d, subtitles)
+        if duration is None:
+            unverified_duration.append(episode)
+        segments, sub_errors = check_intervals(subtitles, "subtitles.json", duration)
+        caps, cap_errors = check_intervals(
+            read_json(caps_f) if caps_f.is_file() else [], "captions.json", duration)
+        count, ref_errors = check_references(knowledge, duration)
+        stats["segs"] += len(segments)
+        stats["knowledge_timestamps"] += count
+        stats["invalid_knowledge_timestamps"] += len(ref_errors)
+        timing[episode] = {"duration": duration, "duration_source": source,
+                           "knowledge_timestamps": count,
+                           "issues": sub_errors + cap_errors + ref_errors}
+        for key, errors in (("subtitle_interval", sub_errors), ("caption_interval", cap_errors),
+                            ("knowledge_timestamp", ref_errors)):
+            if errors:
+                fails[key].append(name)
+        if any(s in c["text"] for c in caps
+               if isinstance(c, dict) and isinstance(c.get("text"), str)
+               for s in spec["skeleton"]):
+            fails["skeleton"].append(name)
 
         headings = [re.sub(r"^\[\d{1,2}:\d{2}(?::\d{2})?\]\s*", "", ln[3:]).strip()
                     for ln in notes.splitlines() if ln.startswith("## [")]
@@ -191,29 +317,36 @@ def main() -> int:
             blob += cards.read_text(encoding="utf-8", errors="ignore")
         if any(n in blob for n in spec["merge_note"]):
             fails["merge_note"].append(name)
-        try:
-            stats["segs"] += len(json.loads(
-                (d / "subtitles.json").read_text(encoding="utf-8")).get("segments", []))
-        except ValueError:
-            pass
 
     print(f"episodes={stats['done']}/{stats['episodes']} "
           f"cards={stats['cards']} segs={stats['segs']} "
           f"nodes={stats['nodes']} bullets={stats['bullets']} "
           f"visual_lines={stats['visual_lines']}")
     print(f"节点带画面描述: {stats['nodes_with_pic']}/{stats['nodes']}")
+    print(f"知识稿时间引用: {stats['knowledge_timestamps']} 处，"
+          f"无效或越界 {stats['invalid_knowledge_timestamps']} 处")
+    if unverified_duration:
+        print(f"[未核验] 缺少有效媒体时长，无法检查时间上界: {len(unverified_duration)} 集")
+        for episode in unverified_duration[:5]:
+            print(f"        - {episode}")
     failed = 0
     for label, key in HARD:
         hit = fails[key]
-        print(f"[{'PASS' if not hit else 'FAIL'}] {label}: {len(hit)} 集")
+        status = "FAIL" if hit else "PASS"
+        if not hit and unverified_duration and (label, key) in TIME_CHECKS:
+            print(f"[上界未完全核验] {label}: 已检查部分未发现异常")
+        else:
+            print(f"[{status}] {label}: {len(hit)} 集")
         for n in hit[:5]:
             print(f"        - {n}")
         failed += bool(hit)
-    print(f"\n结论: {'PASS' if not failed else f'{failed} 项未通过'}")
+    suffix = "（部分时间上界未核验）" if unverified_duration else ""
+    print(f"\n结论: {'PASS' if not failed else f'{failed} 项未通过'}{suffix}")
 
     if report_path:
         report_path.write_text(json.dumps(
-            {"stats": stats, "fails": fails, "passed": not failed},
+            {"stats": stats, "fails": fails, "passed": not failed,
+             "timing": timing, "unverified_duration": unverified_duration},
             ensure_ascii=False, indent=2), encoding="utf-8")
     return 1 if failed else 0
 
