@@ -10,6 +10,26 @@ import extract_frames  # noqa: E402
 import mm_caption as mm  # noqa: E402
 
 
+@pytest.mark.parametrize("before,after", [
+    ("f(x) = +3x", "f(x) = -3x"),
+    ("x = 3", "x = −3"),
+    ("f(x) = x²", "f(x) = x³"),
+    ("a₁ = 4", "a₂ = 4"),
+    ("a_i = 4", "a_j = 4"),
+    ("x^{10}", "x^{11}"),
+    ("x < 3", "x > 3"),
+    ("p = 1/2", "p = 1/3"),
+])
+def test_ocr_keeps_small_formula_edits(before, after):
+    context = "Derivation: fix a positive integer and consider the following case.\n"
+    assert mm.ocr_texts_differ(context + before, context + after)
+
+
+def test_ocr_still_drops_near_duplicate_prose():
+    assert not mm.ocr_texts_differ("Example: solve for x.\nx = 3", "EXAMPLE solve for X. x=3")
+    assert not mm.ocr_texts_differ("Solve for x. x=3 12:01", "Solve for x. x=3 12:02")
+
+
 @pytest.mark.parametrize("mode,starts,appeal,duration,expected,srt_tail", [
     # A 1 fps run with only the initial anchor and a last-second OCR appeal.
     ("dedup", [0.0], 89.0, 89.96, [(0.0, 89.0), (89.0, 89.96)],
@@ -54,7 +74,9 @@ def test_caption_end(monkeypatch, tmp_path, mode, starts, appeal, duration,
         return duration
 
     monkeypatch.setattr(extract_frames, "ffprobe_duration", probe)
-    texts = iter(["Initial equation", "Final solution"])
+    # Exercise both the main gate and the appeal with a one-symbol edit.
+    board = "Derivation: fix a positive integer and consider the following case.\n"
+    texts = iter([board + "f(x) = +3x", board + "f(x) = -3x"])
     monkeypatch.setattr(mm, "caption_frame", lambda *a: next(texts))
     assert mm.main() == 0
     rows = json.loads((tmp_path / "captions.json").read_text())

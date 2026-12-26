@@ -31,6 +31,7 @@ import difflib
 import json
 import math
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -251,18 +252,29 @@ def _norm_ocr(text: str) -> str:
     return "".join(text.split()).casefold()
 
 
+# Compare symbols with adjacent numbers so that page numbers and clocks
+# elsewhere on the slide do not turn every frame into a new equation.
+_NUMBER = r"\d+(?:\.\d+)?"
+_MATH_TOKEN = re.compile(
+    r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻₀-₉₊₋]|[_^]\{?(?:\d+|[a-z])"
+    rf"|(?:(?<!\d){_NUMBER})?[=<>≤≥≠±+−×÷*/^_-](?:{_NUMBER})?"
+)
+
+
 def ocr_texts_differ(prev: str, cur: str, threshold: float = 0.9) -> bool:
     """True when `cur` carries new on-screen knowledge vs `prev`.
 
     Visual change is not knowledge change: dHash keeps frames for cursor
     blinks, partial redraws and animation noise, and the VLM OCR of two such
-    frames is near-identical. This gate (used in --prompt-ocr runs) drops a
-    frame whose OCR text is >= `threshold` similar to the last KEPT frame, so
-    every emitted caption carries new text and wasted VLM calls disappear.
+    frames is near-identical. Keep small formula edits even if the surrounding
+    slide is unchanged. This gate runs after OCR and only drops captions, so
+    it cannot save the VLM call for the current frame.
     """
     a, b = _norm_ocr(prev), _norm_ocr(cur)
     if not a or not b:
         return bool(a) != bool(b)
+    if _MATH_TOKEN.findall(a) != _MATH_TOKEN.findall(b):
+        return True
     return difflib.SequenceMatcher(None, a, b).ratio() < threshold
 
 
@@ -319,10 +331,9 @@ def main() -> int:
                          "caption prompt (for slide/PPT videos where ASR misses "
                          "on-screen text/tables/examples)")
     ap.add_argument("--no-ocr-dedup", action="store_true",
-                    help="disable the OCR text-change gate (default: with "
-                         "--prompt-ocr, a frame whose OCR text is >= 90% "
-                         "similar to the last kept frame is dropped — visual "
-                         "change without knowledge change)")
+                    help="disable the OCR text-change gate (by default "
+                         "--prompt-ocr drops near-duplicates unless math "
+                         "tokens change)")
     ap.add_argument("--ocr-dedup-threshold", type=float, default=0.9,
                     help="similarity ratio above which two OCR texts count as "
                          "the same slide (default 0.9)")
