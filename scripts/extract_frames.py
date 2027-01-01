@@ -20,12 +20,12 @@ Two modes:
 `dedup` is the GENERAL mode for slide/PPT/screencast/talking-head videos: it needs
 no scene-detection threshold tuning (which fails on fade animations and varies per
 video), and its frame count is bounded by --max-frames so downstream VLM cost stays
-predictable on any input. Timestamps stay accurate because fps sampling is uniform.
+predictable on any input. JPEG timestamps use decoded PTS after seek retries.
 
 Output: <out_dir>/frame_%06d.jpg  +  frames.json
 frames.json = {"video","duration","mode","interval","fps","dedup_fps","dedup_hamming",
                "max_frames","count","frames":[{"file","t"}, ...]} so downstream
-scripts (mm_caption.py) can pair each image with its timestamp. Interval records
+scripts (mm_caption.py) can pair each image with its timestamp. Both modes
 also include "time_source" ("source_pts" or "estimated").
 
 Usage:
@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -281,21 +282,44 @@ def _iter_pgm_frames(pipe):
         yield np.frombuffer(pix, dtype=np.uint8).reshape(ph, pw), pw, ph
 
 
+BLANK_RANGE = (16.0, 240.0)
+
+
+def _gray_thumbnail(w: int, h: int) -> str:
+    # Intense downscaling with FFmpeg's default kernel can push a 225-gray
+    # page above 240. Area averaging preserves the background luminance.
+    return f"scale={w}:{h}:flags=area,format=gray"
+
+
+def _gate_luma(px: np.ndarray) -> float:
+    """Luma used only for blank checks, accounting for light backgrounds."""
+    mean = float(px.mean())
+    if mean < 224:
+        return mean
+    # A short formula may occupy just one 9x8 cell. Measure the dark
+    # area across all cells, discounting two luma levels of codec noise.
+    # 0.07 is roughly 100 black pixels on a 768x432 white page, more than
+    # a 7x7 cursor. Normalizing by cell count also works for 17x16 hashes.
+    if np.maximum(mean - 2.0 - px, 0).mean() < 0.07:
+        return 255.0
+    return min(mean, BLANK_RANGE[1])
+
+
 def _hash_all_frames(video: Path, fps: float, hash_size: int = 8,
                      hash_mode: str = "dhash") -> list[tuple[int, np.ndarray, float]]:
-    """Return [(frame_index_0based, hash_bits, mean_luma)] for every frame at
+    """Return [(frame_index_0based, hash_bits, gate_luma)] for every frame at
     `fps`.
 
     Streams an ffmpeg PGM pipe ((n+1) x n grayscale) so hashing needs no image
     lib and no full-video buffering. hash_mode 'dual' concatenates dHash +
     aHash (2*n^2 bits) to cover content that is horizontally monotone
-    (invisible to dHash alone). mean_luma feeds the blank-frame gate in
+    (invisible to dHash alone). gate_luma feeds the blank-frame gate in
     _find_settled.
     """
     w, h = hash_size + 1, hash_size
     proc = subprocess.Popen(
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(video),
-         "-vf", f"fps={fps},scale={w}:{h},format=gray", "-f", "image2pipe",
+         "-vf", f"fps={fps},{_gray_thumbnail(w, h)}", "-f", "image2pipe",
          "-vcodec", "pgm", "-"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
@@ -307,7 +331,7 @@ def _hash_all_frames(video: Path, fps: float, hash_size: int = 8,
             bits = _dhash_bits(px)
             if hash_mode == "dual":
                 bits = np.concatenate([bits, _ahash_bits(px)])
-            out.append((idx, bits, float(px.mean())))
+            out.append((idx, bits, _gate_luma(px)))
             idx += 1
     finally:
         if proc.stdout:
@@ -318,16 +342,13 @@ def _hash_all_frames(video: Path, fps: float, hash_size: int = 8,
     return out
 
 
-BLANK_RANGE = (16.0, 240.0)  # mean luma outside this = blank/flash frame
-
-
 def _find_settled(all_hashes: list[tuple[int, np.ndarray, float]], start: int,
                   settle_eps: int, window_frames: int,
                   blank: tuple[float, float] = BLANK_RANGE
                   ) -> tuple[int, np.ndarray]:
     """From a change detected at `start`, return the first frame that SETTLES:
     its immediate successor is nearly identical (Hamming <= settle_eps) AND it
-    is not a blank/flash frame (mean luma outside `blank`).
+    is not a blank/flash frame (gate luma outside `blank`).
 
     A hard cut settles at `start` itself; a fade/scroll transition advances
     until consecutive frames stop moving (bounded by `window_frames`). The
@@ -349,22 +370,19 @@ def _find_settled(all_hashes: list[tuple[int, np.ndarray, float]], start: int,
 
 
 def _jpg_luma(jpg: Path) -> float:
-    """Mean luma of a JPEG via a tiny ffmpeg decode (9x8 gray PGM)."""
+    """Check the final JPEG with the same blank gate as the hash stream."""
     r = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(jpg), "-vf", "scale=9:8,format=gray",
+        ["ffmpeg", "-v", "error", "-i", str(jpg), "-vf", _gray_thumbnail(9, 8),
          "-f", "image2pipe", "-vcodec", "pgm", "-"],
         capture_output=True, check=True,
     )
-    body = r.stdout.split(b"P5\n", 1)[1]
-    nl1 = body.index(b"\n")
-    nl2 = body.index(b"\n", nl1 + 1)
-    w, h = (int(x) for x in body[:nl1].split())
-    px = np.frombuffer(body[nl2 + 1:nl2 + 1 + w * h], dtype=np.uint8)
-    return float(px.mean())
+    return _gate_luma(read_pgm(r.stdout))
 
 
 def _extract_jpg_settled(video: Path, t: float, jpg: Path, fps: float,
-                         blank: tuple[float, float] = BLANK_RANGE) -> bool:
+                         blank: tuple[float, float] = BLANK_RANGE, *,
+                         record: dict | None = None, lower: float = -1,
+                         upper: float = math.inf) -> bool:
     """Write one JPEG at `t`; retry around `t` until we get a usable frame.
 
     Two distinct failure modes, both seen in the wild:
@@ -380,28 +398,37 @@ def _extract_jpg_settled(video: Path, t: float, jpg: Path, fps: float,
        check=True a single tail frame aborted the whole run, and since main()
        rmtree's the out-dir first that lost EVERY frame of the video.
 
-    Returns True if a usable JPEG was written.
+    Only accept timestamps strictly between lower and upper. Record the PTS
+    of the first frame decoded after a successful seek, not the candidate
+    that triggered it. Return True if a usable JPEG was written.
     """
     # forward first (mode 1), then backward (mode 2), then wider backward
     cands = [t, t + 0.5 / fps, t + 1.0 / fps,
              t - 0.5 / fps, t - 1.0 / fps, t - 2.0, t - 4.0]
-    for k, tt in enumerate(cands):
+    for tt in cands:
         if tt < 0:
             continue
+        # -ss may land between source frames. Keep the input clock (relative
+        # to the start of the media) and avoid rounded showinfo pts_time.
         r = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error",
-             "-ss", f"{tt:.3f}", "-i", str(video), "-frames:v", "1",
+            ["ffmpeg", "-hide_banner", "-loglevel", "info", "-nostats",
+             "-ss", f"{tt:.3f}", "-copyts", "-start_at_zero", "-i", str(video),
+             "-vf", "settb=AVTB,showinfo", "-frames:v", "1",
              "-q:v", "3", "-y", str(jpg)],
-            capture_output=True, text=True,
+            capture_output=True, text=True, errors="replace",
         )
         if r.returncode != 0 or not jpg.exists() or jpg.stat().st_size == 0:
             jpg.unlink(missing_ok=True)   # never leave a 0-byte frame behind
             continue
-        if k == len(cands) - 1:  # last try: accept whatever we got
+        pts = re.search(r"Parsed_showinfo_.*?\]\s*n:\s*0\s+pts:\s*(-?\d+)\b", r.stderr)
+        actual = int(pts[1]) / 1_000_000 if pts else round(tt, 3)
+        if 0 <= actual and lower < actual < upper and blank[0] <= _jpg_luma(jpg) <= blank[1]:
+            if record is not None:
+                record.update(t=actual, time_source="source_pts" if pts else "estimated")
+                if actual != t:
+                    record["requested_t"] = t
             return True
-        m = _jpg_luma(jpg)
-        if blank[0] <= m <= blank[1]:
-            return True
+        jpg.unlink(missing_ok=True)
     return False
 
 
@@ -409,7 +436,7 @@ def extract_dedup(video: Path, out_dir: Path, fps: float, hamming: int,
                   max_frames: int, hash_size: int = 8, hash_mode: str = "dhash",
                   settle_window: float = 2.0, settle_eps: int = 0,
                   tail_eps: int = 0,
-                  suspects_out: list | None = None) -> list[dict]:
+                  suspects_out: list | None = None, *, duration: float = math.inf) -> list[dict]:
     """Dense uniform sampling + dHash dedup + settle + cap to max_frames.
 
     Returns records with accurate timestamps. A frame is kept when its dHash
@@ -521,8 +548,11 @@ def extract_dedup(video: Path, out_dir: Path, fps: float, hamming: int,
     for n, t in enumerate(kept_idx, 1):
         jpg = out_dir / f"frame_{n:06d}.jpg"
         # -ss before -i for fast seek; blank frames (fade mid-states) retry later.
-        if _extract_jpg_settled(video, t, jpg, fps) and jpg.exists():
-            records.append({"file": str(jpg), "t": t})
+        row = {"file": str(jpg), "t": t}
+        previous = records[-1]["t"] if records else -1
+        if _extract_jpg_settled(video, t, jpg, fps, record=row, lower=previous,
+                                upper=duration) and jpg.exists():
+            records.append(row)
     return records
 
 
@@ -611,7 +641,7 @@ def main() -> int:
                              settle_window=args.settle_window,
                              settle_eps=args.settle_eps,
                              tail_eps=args.tail_eps,
-                             suspects_out=suspects)
+                             suspects_out=suspects, duration=duration)
         nbits = args.hash_size * args.hash_size * (2 if args.hash_mode == "dual" else 1)
         print(f"[ok] extracted {len(recs)} dedup frames "
               f"(fps={args.dedup_fps}, {args.hash_mode} hamming>"
@@ -623,11 +653,26 @@ def main() -> int:
         else:
             sel_t = cap_by_time([s["t"] for s in suspects], args.max_suspects)
             sel = [s for s in suspects if s["t"] in sel_t]
+        # Do not let a retry move an appeal past its slide or onto an
+        # already emitted frame. The original anchor may have been capped.
+        previous = -1.0
         for n, s in enumerate(sel, 1):
             jpg = args.out_dir / f"suspect_{n:03d}.jpg"
-            if _extract_jpg_settled(args.video, s["t"], jpg, args.dedup_fps) \
-                    and jpg.exists():
+            lower, upper = -1.0, duration
+            for frame in recs:
+                if frame.get("requested_t", frame["t"]) >= s["t"]:
+                    upper = frame["t"]
+                    break
+                lower = frame["t"]
+            if lower < 0:
+                # No retained anchor precedes this candidate. Preserve the
+                # original lower bound rather than using a negative timestamp.
+                lower = s["anchor_t"]
+            if _extract_jpg_settled(args.video, s["t"], jpg, args.dedup_fps, record=s,
+                                    lower=max(lower, previous), upper=upper):
                 s["file"] = str(jpg)
+                s["anchor_t"] = lower
+                previous = s["t"]
         sel = [s for s in sel if "file" in s]
         if sel:
             print(f"[ok] {len(sel)} appeal candidates (dropped-run finals, "

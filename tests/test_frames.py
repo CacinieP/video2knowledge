@@ -80,7 +80,7 @@ def _dedup_with_samples(samples, tmpdir: Path):
     ef._hash_all_frames = lambda *a, **k: [
         (i, b, 128.0) for i, b in enumerate(samples)]
     ef.ffprobe_duration = lambda p: float(len(samples))
-    ef._extract_jpg_settled = lambda v, t, jpg, fps: (
+    ef._extract_jpg_settled = lambda v, t, jpg, fps, **kwargs: (
         Path(jpg).write_bytes(b"x") or True)
     try:
         return ef.extract_dedup(Path("v.mp4"), Path(tmpdir), 1.0, 20, 360)
@@ -129,7 +129,7 @@ def _dedup_with_suspects(samples, tmpdir: Path):
     ef._hash_all_frames = lambda *a, **k: [
         (i, b, 128.0) for i, b in enumerate(samples)]
     ef.ffprobe_duration = lambda p: float(len(samples))
-    ef._extract_jpg_settled = lambda v, t, jpg, fps: (
+    ef._extract_jpg_settled = lambda v, t, jpg, fps, **kwargs: (
         Path(jpg).write_bytes(b"x") or True)
     try:
         susp = []
