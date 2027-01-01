@@ -34,6 +34,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -252,13 +253,52 @@ def _norm_ocr(text: str) -> str:
     return "".join(text.split()).casefold()
 
 
-# Compare symbols with adjacent numbers so that page numbers and clocks
-# elsewhere on the slide do not turn every frame into a new equation.
-_NUMBER = r"\d+(?:\.\d+)?"
-_MATH_TOKEN = re.compile(
-    r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻₀-₉₊₋]|[_^]\{?(?:\d+|[a-z])"
-    rf"|(?:(?<!\d){_NUMBER})?[=<>≤≥≠±+−×÷*/^_-](?:{_NUMBER})?"
-)
+_SUP = "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿⁱ"
+_SUB = "₀₁₂₃₄₅₆₇₈₉₊₋ₐₑₒₓₔₕₖₗₘₙₚₛₜᵢⱼᵣᵤᵥ"
+_CLOCK = r"(?:\d{1,2}:)?\d{1,2}:\d{2}"
+_OPS = str.maketrans({"−": "-", "≤": "<=", "≥": ">=", "≠": "!=", "×": "*", "÷": "/"})
+_TEX = {"le": "<=", "leq": "<=", "ge": ">=", "geq": ">=", "neq": "!=", "times": "*"}
+
+
+def _comparison_text(text: str) -> str:
+    """Fold common OCR typography for comparison only. Keep original evidence."""
+    def group(m):
+        value = unicodedata.normalize("NFKC", m[0])
+        return value if len(value) == 1 else "{" + value + "}"
+
+    for glyphs, op in ((_SUP, "^"), (_SUB, "_")):
+        text = re.sub(f"[{glyphs}]+", lambda m: op + group(m), text)
+    text = re.sub("[！-～]", lambda m: chr(ord(m[0]) - 0xFEE0), text).translate(_OPS)
+    text = re.sub(r"\\(leq?|geq?|neq|times)\b", lambda m: _TEX[m[1]], text)
+    # In TeX x^10 means x^{1}0, not x^{10}. Keep multi-character groups.
+    text = re.sub(r"([_^])\{([0-9a-zA-Z])\}", r"\1\2", text)
+    text = re.sub(r"\{[^{}\n]*\}", lambda m: re.sub(r"[ \t]+", "", m[0]), text)
+    # Ignore detached clock/progress overlays before joining operators. Keep
+    # line and word boundaries so a page number cannot become a coefficient.
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(rf"(?<!\S)(?<![=<>] ){_CLOCK}(?: ?/ ?{_CLOCK})?(?!\S)", " ", text)
+    text = re.sub(r"(?m)^ ?[-*•] ?(?=[a-zA-Z]{2,}(?: |$)|[\u4e00-\u9fff])", "", text)
+    return re.sub(r" ?([=<>!±+*/^_-]) ?", r"\1", text)
+
+
+def _formulas(text: str) -> list[str] | dict[str, str]:
+    """Keep case, operand order and grouped scripts even when prose is casefolded."""
+    formulas = []
+    text = re.sub(r"(?<!\d):|:(?!\d)", " ", text)
+    for span in re.findall(r"[a-zA-Zα-ωΑ-Ω0-9.,:=<>!±+*/^_(){}\\-]+", text):
+        span = span.strip(".,")
+        # Bare hyphens and asterisks also occur in prose and Markdown.
+        if re.search(r"[=<>±^_]|\\(?:[dt]?frac|sqrt|bar|overline)\b"
+                     r"|^[+-](?:[A-Za-zα-ωΑ-Ω]\b|[A-Za-z]*\()"
+                     r"|[+*/-]\d|\d[+*/-]|(?<![A-Za-z])[A-Za-z][+*/-][A-Za-z](?![A-Za-z])", span):
+            formulas.append(span)
+    # OCR can swap independent columns. Never sort individual operators or
+    # values: x=1/y=2 and x=2/y=1 must remain distinguishable.
+    if all(re.fullmatch(r"[A-Za-z]=[+-]?\d+(?:\.\d+)?", f) for f in formulas):
+        bindings = {f[0]: f[2:] for f in formulas}
+        if len(bindings) == len(formulas):
+            return bindings
+    return formulas
 
 
 def ocr_texts_differ(prev: str, cur: str, threshold: float = 0.9) -> bool:
@@ -270,10 +310,11 @@ def ocr_texts_differ(prev: str, cur: str, threshold: float = 0.9) -> bool:
     slide is unchanged. This gate runs after OCR and only drops captions, so
     it cannot save the VLM call for the current frame.
     """
+    prev, cur = _comparison_text(prev), _comparison_text(cur)
     a, b = _norm_ocr(prev), _norm_ocr(cur)
     if not a or not b:
         return bool(a) != bool(b)
-    if _MATH_TOKEN.findall(a) != _MATH_TOKEN.findall(b):
+    if _formulas(prev) != _formulas(cur):
         return True
     return difflib.SequenceMatcher(None, a, b).ratio() < threshold
 
@@ -471,6 +512,11 @@ def main() -> int:
                 print(f"[mm] appeal @ {s['t']:.1f}s skipped "
                       f"({type(e).__name__}: {e})", file=sys.stderr)
                 continue
+            if ocr_gate:
+                text = strip_degenerate_visual(text)
+                if not text:
+                    blank += 1
+                    continue
             differs_prev = prev_kept is None or ocr_texts_differ(
                 prev_kept["text"], text, args.ocr_dedup_threshold)
             differs_next = next_kept is None or ocr_texts_differ(
