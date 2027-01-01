@@ -281,21 +281,44 @@ def _iter_pgm_frames(pipe):
         yield np.frombuffer(pix, dtype=np.uint8).reshape(ph, pw), pw, ph
 
 
+BLANK_RANGE = (16.0, 240.0)
+
+
+def _gray_thumbnail(w: int, h: int) -> str:
+    # Intense downscaling with FFmpeg's default kernel can push a 225-gray
+    # page above 240. Area averaging preserves the background luminance.
+    return f"scale={w}:{h}:flags=area,format=gray"
+
+
+def _gate_luma(px: np.ndarray) -> float:
+    """Luma used only for blank checks, accounting for light backgrounds."""
+    mean = float(px.mean())
+    if mean < 224:
+        return mean
+    # In the brightest eighth of the range, ignore nearly uniform pages
+    # and isolated cursors. Rescue even >240 whiteboards if at least two
+    # cells show stronger ink contrast, keeping dim flashes out.
+    contrast = 12 if mean > BLANK_RANGE[1] else 4
+    if np.count_nonzero(px <= mean - contrast) < 2:
+        return 255.0
+    return min(mean, BLANK_RANGE[1])
+
+
 def _hash_all_frames(video: Path, fps: float, hash_size: int = 8,
                      hash_mode: str = "dhash") -> list[tuple[int, np.ndarray, float]]:
-    """Return [(frame_index_0based, hash_bits, mean_luma)] for every frame at
+    """Return [(frame_index_0based, hash_bits, gate_luma)] for every frame at
     `fps`.
 
     Streams an ffmpeg PGM pipe ((n+1) x n grayscale) so hashing needs no image
     lib and no full-video buffering. hash_mode 'dual' concatenates dHash +
     aHash (2*n^2 bits) to cover content that is horizontally monotone
-    (invisible to dHash alone). mean_luma feeds the blank-frame gate in
+    (invisible to dHash alone). gate_luma feeds the blank-frame gate in
     _find_settled.
     """
     w, h = hash_size + 1, hash_size
     proc = subprocess.Popen(
         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(video),
-         "-vf", f"fps={fps},scale={w}:{h},format=gray", "-f", "image2pipe",
+         "-vf", f"fps={fps},{_gray_thumbnail(w, h)}", "-f", "image2pipe",
          "-vcodec", "pgm", "-"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
@@ -307,7 +330,7 @@ def _hash_all_frames(video: Path, fps: float, hash_size: int = 8,
             bits = _dhash_bits(px)
             if hash_mode == "dual":
                 bits = np.concatenate([bits, _ahash_bits(px)])
-            out.append((idx, bits, float(px.mean())))
+            out.append((idx, bits, _gate_luma(px)))
             idx += 1
     finally:
         if proc.stdout:
@@ -318,16 +341,13 @@ def _hash_all_frames(video: Path, fps: float, hash_size: int = 8,
     return out
 
 
-BLANK_RANGE = (16.0, 240.0)  # mean luma outside this = blank/flash frame
-
-
 def _find_settled(all_hashes: list[tuple[int, np.ndarray, float]], start: int,
                   settle_eps: int, window_frames: int,
                   blank: tuple[float, float] = BLANK_RANGE
                   ) -> tuple[int, np.ndarray]:
     """From a change detected at `start`, return the first frame that SETTLES:
     its immediate successor is nearly identical (Hamming <= settle_eps) AND it
-    is not a blank/flash frame (mean luma outside `blank`).
+    is not a blank/flash frame (gate luma outside `blank`).
 
     A hard cut settles at `start` itself; a fade/scroll transition advances
     until consecutive frames stop moving (bounded by `window_frames`). The
@@ -349,18 +369,13 @@ def _find_settled(all_hashes: list[tuple[int, np.ndarray, float]], start: int,
 
 
 def _jpg_luma(jpg: Path) -> float:
-    """Mean luma of a JPEG via a tiny ffmpeg decode (9x8 gray PGM)."""
+    """Check the final JPEG with the same blank gate as the hash stream."""
     r = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(jpg), "-vf", "scale=9:8,format=gray",
+        ["ffmpeg", "-v", "error", "-i", str(jpg), "-vf", _gray_thumbnail(9, 8),
          "-f", "image2pipe", "-vcodec", "pgm", "-"],
         capture_output=True, check=True,
     )
-    body = r.stdout.split(b"P5\n", 1)[1]
-    nl1 = body.index(b"\n")
-    nl2 = body.index(b"\n", nl1 + 1)
-    w, h = (int(x) for x in body[:nl1].split())
-    px = np.frombuffer(body[nl2 + 1:nl2 + 1 + w * h], dtype=np.uint8)
-    return float(px.mean())
+    return _gate_luma(read_pgm(r.stdout))
 
 
 def _extract_jpg_settled(video: Path, t: float, jpg: Path, fps: float,
@@ -385,7 +400,7 @@ def _extract_jpg_settled(video: Path, t: float, jpg: Path, fps: float,
     # forward first (mode 1), then backward (mode 2), then wider backward
     cands = [t, t + 0.5 / fps, t + 1.0 / fps,
              t - 0.5 / fps, t - 1.0 / fps, t - 2.0, t - 4.0]
-    for k, tt in enumerate(cands):
+    for tt in cands:
         if tt < 0:
             continue
         r = subprocess.run(
@@ -397,11 +412,10 @@ def _extract_jpg_settled(video: Path, t: float, jpg: Path, fps: float,
         if r.returncode != 0 or not jpg.exists() or jpg.stat().st_size == 0:
             jpg.unlink(missing_ok=True)   # never leave a 0-byte frame behind
             continue
-        if k == len(cands) - 1:  # last try: accept whatever we got
-            return True
         m = _jpg_luma(jpg)
         if blank[0] <= m <= blank[1]:
             return True
+        jpg.unlink(missing_ok=True)
     return False
 
 
