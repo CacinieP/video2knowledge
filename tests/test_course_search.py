@@ -173,3 +173,87 @@ def test_query_never_creates_a_db_and_index_rejects_foreign_databases_and_roots(
     run(db, "index", "--root", second, fail=True)
     assert len(query(db, "--text", "矩阵")) == 1
     assert db.read_bytes() == original
+
+
+def test_stale_or_foreign_frame_is_never_returned(tmp_path):
+    db = tmp_path / "course.db"
+    name = "frames/frame_000001.jpg"
+    d = lesson(tmp_path / "a", [row(1, 2, "矩阵", frame_file=name)])
+    (d / "frames").mkdir()
+    (d / name).write_bytes(b"original")
+    (d / "captions.json").write_text("[]")
+    manifest = d / "frames/frames.json"
+    manifest.write_text(json.dumps({"duration": 3, "frames": [{"t": 1, "file": name}]}))
+    run(db, "index", "--root", tmp_path)
+    hit, = query(db, "--text", "矩阵")
+    assert hit["duration_source"] == "frames/frames.json"
+    assert hit["visual"]["frame_file"] == name
+    assert "_frame_sha256" not in hit["visual"]
+    (d / name).write_bytes(b"unrelated")
+    hit, = query(db, "--text", "矩阵")
+    assert "frame_file" not in hit["visual"]
+    assert hit["visual"]["frame_status"] == "missing_or_changed"
+    (d / "captions.json").write_text('[{"text":"changed"}]')
+    assert not query(db, "--text", "矩阵")
+
+    manifest.write_text(json.dumps({"frames": [{"t": 2, "file": name}]}))
+    run(db, "index", "--root", tmp_path)
+    hit, = query(db, "--text", "矩阵")
+    assert "frame_file" not in hit["visual"]
+
+
+def test_nested_sources_respect_episode_boundaries(tmp_path):
+    db = tmp_path / "course.db"
+    frame = "frames/frame_000001.jpg"
+    d = lesson(tmp_path / "a", [row(1, 2, "行列式", frame_file=frame)])
+    other = lesson(tmp_path / "b", [])
+    for base in (d, other, d / "ocr"):
+        (base / "frames").mkdir(parents=True)
+        (base / frame).touch()
+        (base / "captions.json").write_text("[]")
+        (base / "frames/frames.json").write_text(json.dumps({"frames": [{"file": frame, "t": 1}]}))
+    path = d / "merged.json"
+    merged = json.loads(path.read_text())
+    for source in ("../b/captions.json", "../missing/captions.json", str(other / "captions.json")):
+        path.write_text(json.dumps(dict(merged, visual_source=source)))
+        run(db, "index", "--root", tmp_path)
+        hit, = query(db, "--text", "行列式")
+        assert "frame_file" not in hit["visual"]
+    path.write_text(json.dumps(dict(merged, visual_source="ocr/captions.json")))
+    run(db, "index", "--root", tmp_path)
+    hit, = query(db, "--text", "行列式")
+    assert hit["visual"]["frame_file"] == "ocr/" + frame
+    (d / "ocr/frames/frames.json").write_text('{"duration":1}')
+    assert not query(db, "--text", "行列式")
+
+
+def test_formula_cannot_span_ocr_lines_or_reuse_unmatched_slide(tmp_path):
+    db = tmp_path / "course.db"
+    lesson(tmp_path, [row(1, 3, "x=1\n-2", matched=False), row(8, 9, "y=5")],
+           [row(1, 2, "第一句", visual_index=0, visual="x=1\n-2", match="time"),
+            row(2, 3, "第二句", visual="y=5", match="time")])
+    run(db, "index", "--root", tmp_path)
+    assert not query(db, "--formula", "x=1-2")
+    assert not query(db, "--text", "第一句", "--formula", "x=1")
+    assert not query(db, "--text", "第二句", "--formula", "y=5")
+    assert len(query(db, "--formula", "x=1")) == 1
+    assert len(query(db, "--formula", "y=5")) == 1
+    assert all(not r["visual"] for r in query(db, "--text", "句"))
+
+
+def test_old_index_requires_refresh_and_never_serializes_bad_duration(tmp_path):
+    db = tmp_path / "course.db"
+    d = lesson(tmp_path, [row(1, 2, "向量"), row(3, 4, "无文字\n无文字")])
+    path = d / "merged.json"
+    data = json.loads(path.read_text())
+    for duration in (float("inf"), True, -1):
+        path.write_text(json.dumps(dict(data, duration=duration)))
+        run(db, "index", "--root", tmp_path)
+        hit, = query(db, "--text", "向量")
+        assert hit["duration"] is None
+        assert not query(db, "--text", "无文字")
+    with closing(sqlite3.connect(db)) as con, con:
+        con.execute("UPDATE v2k_course SET version = 1")
+    run(db, "query", "--text", "向量", fail=True)
+    run(db, "index", "--root", tmp_path)
+    assert len(query(db, "--text", "向量")) == 1
