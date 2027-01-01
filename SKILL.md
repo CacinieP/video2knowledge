@@ -3,8 +3,9 @@ name: video2knowledge
 description: >-
   Turn local videos into timestamped transcripts, source-grounded study notes,
   illustrated HTML notes and Anki cards. Use for lecture/course notes, narrated
-  tutorials, silent screen recordings, transcription, study-card generation or
-  resuming an interrupted video2knowledge batch. Choose ASR, visual-only or
+  tutorials, silent screen recordings, transcription, study-card generation,
+  searching existing course transcripts and board formulas, or resuming an
+  interrupted video2knowledge batch. Choose ASR, visual-only or
   audio/visual fusion from the source and requested outputs. Process locally
   by default; use cloud ASR/LLM/VLM only when the user chooses that destination.
 ---
@@ -12,6 +13,12 @@ description: >-
 # Video2Knowledge
 
 ## 1. Resolve the task and execution environment
+
+For search over existing fusion results, go directly to
+[course-search.md](references/course-search.md). Run the local index and
+query commands. No inference setup or retranscription is needed. Report the
+lesson and separate board and speech times, flag pending review and missing
+frames, and never infer an answer from an OCR hit alone.
 
 - Resolve the skill root from this SKILL.md's location, not the user's working
   directory. Resolve the video/library and output directory to absolute paths.

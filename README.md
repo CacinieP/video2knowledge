@@ -8,6 +8,7 @@
 用 video2knowledge 把 /Users/me/Movies/lecture.mp4 做成中文图文笔记，保持本地。
 这个录屏没有声音：/Users/me/Movies/demo.mp4。整理画面步骤，输出 HTML。
 继续处理上次中断的中文课程库，沿用 /Users/me/runs/course，告诉我失败了哪些。
+从已生成的课程笔记里搜「容斥原理」，按集列出讲解时间和能找到的板书原帧。
 ```
 
 默认笔记交付 Markdown + HTML；字幕、Anki、DOCX/PDF 按任务选择。
@@ -97,6 +98,7 @@ PY="$SKILL_ROOT/.venv/bin/python"
 | 无声录屏的图文笔记／OCR | [纯画面配方](references/path1-multimodal.md) |
 | 讲解与屏幕内容结合 | [音画融合配方](references/path3-fusion.md) |
 | 中文课程库、失败重跑 | [批处理与续跑](references/batch-resume.md) |
+| 在已有音画融合结果中跨集检索正文、公式和原帧 | [本地课程检索](references/course-search.md) |
 | Anki、DOCX/PDF、输出验收 | [产物说明](references/outputs.md) |
 | 可选云端处理 | [端点与数据边界](references/cloud.md) |
 | 百炼／千问 Token Plan ASR（`qwen-asr`，qwen-audio-3.0-asr-flash） | [Qwen ASR flash 说明](references/qwen-asr.md) |

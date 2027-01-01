@@ -5,6 +5,13 @@ __pycache__/
 
 # All run outputs stay local (videos, frames, subtitles, cards — never committed)
 runs/
+# Local course search databases can contain full transcripts and filenames.
+*.sqlite3
+*.sqlite3-*
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
 
 # Local video sources
 *.mp4
