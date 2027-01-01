@@ -37,6 +37,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+from bisect import bisect_left
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -256,6 +257,7 @@ def _norm_ocr(text: str) -> str:
 _SUP = "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿⁱ"
 _SUB = "₀₁₂₃₄₅₆₇₈₉₊₋ₐₑₒₓₔₕₖₗₘₙₚₛₜᵢⱼᵣᵤᵥ"
 _CLOCK = r"(?:\d{1,2}:)?\d{1,2}:\d{2}"
+_EXTRA_OPS = "∈∉∩∪⊆⊇⊂⊃∅≈≉≡≢∝√∑∏∫∞→↔⇒⇔"
 _OPS = str.maketrans({"−": "-", "≤": "<=", "≥": ">=", "≠": "!=", "×": "*", "÷": "/"})
 _TEX = {"le": "<=", "leq": "<=", "ge": ">=", "geq": ">=", "neq": "!=", "times": "*"}
 
@@ -277,19 +279,23 @@ def _comparison_text(text: str) -> str:
     # line and word boundaries so a page number cannot become a coefficient.
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(rf"(?<!\S)(?<![=<>] ){_CLOCK}(?: ?/ ?{_CLOCK})?(?!\S)", " ", text)
-    text = re.sub(r"(?m)^ ?[-*•] ?(?=[a-zA-Z]{2,}(?: |$)|[\u4e00-\u9fff])", "", text)
-    return re.sub(r" ?([=<>!±+*/^_-]) ?", r"\1", text)
+    text = re.sub(rf"(?<=[\[(]) ?{_CLOCK} ?/ ?{_CLOCK} ?(?=[\])])", "", text)
+    # A leading minus in "-AB = C" must not become a list marker.
+    text = re.sub(rf"(?m)^ ?[-*•] ?(?!.*[=<>±{_EXTRA_OPS}])"
+                  r"(?=[a-zA-Z]{2,}(?: |$)|[\u4e00-\u9fff])", "", text)
+    return re.sub(rf" ?([=<>!±+*/^_{_EXTRA_OPS}-]) ?", r"\1", text)
 
 
 def _formulas(text: str) -> list[str] | dict[str, str]:
     """Keep case, operand order and grouped scripts even when prose is casefolded."""
     formulas = []
     text = re.sub(r"(?<!\d):|:(?!\d)", " ", text)
-    for span in re.findall(r"[a-zA-Zα-ωΑ-Ω0-9.,:=<>!±+*/^_(){}\\-]+", text):
+    for span in re.findall(r"[a-zA-Zα-ωΑ-Ω0-9.,:=<>!±+*/^_(){}\\"
+                           + _EXTRA_OPS + "-]+", text):
         span = span.strip(".,")
         # Bare hyphens and asterisks also occur in prose and Markdown.
-        if re.search(r"[=<>±^_]|\\(?:[dt]?frac|sqrt|bar|overline)\b"
-                     r"|^[+-](?:[A-Za-zα-ωΑ-Ω]\b|[A-Za-z]*\()"
+        if re.search(rf"[=<>±^_{_EXTRA_OPS}]|\\(?:[dt]?frac|sqrt|bar|overline)\b"
+                     r"|^[+-](?:[A-Za-zα-ωΑ-Ω]+\b|[A-Za-z]*\()"
                      r"|[+*/-]\d|\d[+*/-]|(?<![A-Za-z])[A-Za-z][+*/-][A-Za-z](?![A-Za-z])", span):
             formulas.append(span)
     # OCR can swap independent columns. Never sort individual operators or
@@ -425,7 +431,6 @@ def main() -> int:
     captions = []
     dropped = 0
     blank = 0
-    prev_text: str | None = None
     # Sparse anchors can precede the last successful appeal by minutes.
     # Use the source duration measured during extraction, probing older manifests.
     duration = mdata.get("duration")
@@ -455,22 +460,15 @@ def main() -> int:
             # A blank slide still yields a document: the prompt's table skeleton,
             # a repeated glyph run, or a formula-shaped invention. Drop the frame
             # here (the producer) so no downstream stage has to guess whether an
-            # OCR line is real. prev_text is deliberately not updated: a blank
-            # frame must not become the baseline the next slide is compared to.
+            # OCR line is real. Blank frames must not become the baseline for
+            # the next slide.
             text = strip_degenerate_visual(text)
             if not text:
                 blank += 1
                 print(f"[mm] {i+1}/{len(frames)} @ {fr['t']:.1f}s: no readable "
                       f"text — dropped (blank slide)", file=sys.stderr)
                 continue
-        if ocr_gate and prev_text is not None and \
-                not ocr_texts_differ(prev_text, text, args.ocr_dedup_threshold):
-            dropped += 1
-            print(f"[mm] {i+1}/{len(frames)} @ {fr['t']:.1f}s: OCR text unchanged"
-                  f" — dropped (visual change, no knowledge change)", file=sys.stderr)
-            continue
         captions.append(_caption(fr, text, args.out_dir))
-        prev_text = text
         preview = text.replace("\n", " ")[:60]
         print(f"[mm] {i+1}/{len(frames)} @ {fr['t']:.1f}s ({elapsed:.1f}s): {preview}",
               file=sys.stderr)
@@ -478,28 +476,17 @@ def main() -> int:
     # ---- appeals: OCR-verify dropped-run finals (hash-gate collateral) ----
     # The hash gate is content-blind; a run-final differing from its anchor
     # by dist in (appeal_floor, hamming] was dropped without a content check.
-    # OCR it now and admit iff its text is NEW: it must differ from BOTH the
-    # previous kept caption (the anchor — anchor itself may have been text-
-    # gated, so fall back to the last kept before it) and the NEXT kept
-    # caption — a suspect that only mirrors the following slide is a redundant
-    # intermediate, not recovered content. Content-level repair with no ASR
-    # involvement, so silent videos are covered too. Bounded by extract's
-    # --max-suspects cap.
+    # Compare against the actual neighbours in media time. A repeated
+    # primary can be the return to A after an appealed A -> B -> A edit.
     if appeals and args.prompt_ocr:
         admitted = 0
-        for s in appeals:
-            if any(c["start"] == s["t"] for c in captions):
+        for s in sorted(appeals, key=lambda candidate: candidate["t"]):
+            pos = bisect_left(captions, s["t"], key=lambda c: c["start"])
+            if pos < len(captions) and captions[pos]["start"] == s["t"]:
                 continue
             f = Path(s["file"])
             if not f.is_file():
                 continue
-            prev_kept = None
-            next_kept = None
-            for c in captions:
-                if c["start"] <= s["anchor_t"] + 0.01:
-                    prev_kept = c
-                elif c["start"] > s["t"] and next_kept is None:
-                    next_kept = c
             try:
                 text = caption_frame(args.host, args.model, f, prompt, True)
             except Exception as e:
@@ -517,27 +504,31 @@ def main() -> int:
                 if not text:
                     blank += 1
                     continue
-            differs_prev = prev_kept is None or ocr_texts_differ(
-                prev_kept["text"], text, args.ocr_dedup_threshold)
-            differs_next = next_kept is None or ocr_texts_differ(
-                next_kept["text"], text, args.ocr_dedup_threshold)
-            if differs_prev and differs_next:
-                captions.append(_caption(s, text, args.out_dir))
-                admitted += 1
-                print(f"[mm] appeal ADMITTED @ {s['t']:.1f}s (dist {s.get('dist')}"
-                      f" from anchor {s['anchor_t']:.1f}s): "
-                      f"{text.replace(chr(10), ' ')[:60]}", file=sys.stderr)
-            else:
-                why = ("matches anchor" if not differs_prev
-                       else "mirrors following slide")
-                print(f"[mm] appeal dismissed @ {s['t']:.1f}s — {why}",
-                      file=sys.stderr)
+                neighbours = captions[max(0, pos - 1):pos + 1]
+                if any(not ocr_texts_differ(c["text"], text, args.ocr_dedup_threshold)
+                       for c in neighbours):
+                    print(f"[mm] appeal dismissed @ {s['t']:.1f}s — matches neighbour",
+                          file=sys.stderr)
+                    continue
+            captions.insert(pos, _caption(s, text, args.out_dir))
+            admitted += 1
+            print(f"[mm] appeal ADMITTED @ {s['t']:.1f}s (dist {s.get('dist')}"
+                  f" from anchor {s['anchor_t']:.1f}s): "
+                  f"{text.replace(chr(10), ' ')[:60]}", file=sys.stderr)
         print(f"[mm] appeals: {admitted}/{len(appeals)} admitted "
               f"(hash-gate collateral recovered)", file=sys.stderr)
 
     # Each kept caption runs until the next KEPT frame (covering dropped
     # duplicates' time). The final caption covers the remaining video.
-    captions.sort(key=lambda c: c["start"])
+    if ocr_gate:
+        kept = []
+        for caption in captions:
+            if kept and not ocr_texts_differ(kept[-1]["text"], caption["text"],
+                                             args.ocr_dedup_threshold):
+                dropped += 1
+                continue
+            kept.append(caption)
+        captions = kept
     for i, c in enumerate(captions):
         c["end"] = captions[i + 1]["start"] if i + 1 < len(captions) \
             else duration

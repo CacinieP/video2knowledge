@@ -42,6 +42,11 @@ import mm_caption as mm  # noqa: E402
     (r"x \le 4", r"x \ge 4"),
     ("＋３", "－３"),
     ("AB = C", "BA = C"),
+    ("-AB = C", "AB = C"),
+    ("- sin x = y", "sin x = y"),
+    ("x ∈ A", "x ∉ A"),
+    ("P(A∩B) = 1", "P(A∪B) = 1"),
+    ("x ≈ 2", "x ≈ 3"),
     ("x - y", "y - x"),
     ("x = 1\ny = 2", "x = 2\ny = 1"),
     ("x = 1\nx = 2", "x = 2\nx = 1"),
@@ -61,6 +66,7 @@ def test_ocr_still_drops_near_duplicate_prose():
     ("x = 3\n1", "x = 3\n2"),
     ("12:01\n- example", "12:02\n- example"),
     ("00:01 / 10:00", "00:02 / 10:00"),
+    ("x=3 (12:59 / 15:00)", "x=3 (13:00 / 15:00)"),
     ("• item one", "- item one"),
     ("well-known fact", "well known fact"),
     ("*仅此", "- 仅此"),
@@ -166,3 +172,37 @@ def test_ocr_cleans_appeals_like_anchors(monkeypatch, tmp_path):
     assert [(r["start"], r["end"]) for r in rows] == [(0, 3), (3, 5)]
     assert [r["text"] for r in rows] == [
         f"| Topic | Formula |\n| Signed term | x = {term} |" for term in ("-3", "+3")]
+
+
+@pytest.mark.parametrize("dedup,expected", [
+    (True, [0, 1, 3, 6]),
+    (False, [0, 1, 2, 3, 6]),
+])
+def test_appeal_recovers_short_edit_before_original_returns(monkeypatch, tmp_path,
+                                                           dedup, expected):
+    """The original at 3 s must end the appeal even if identical to the first frame."""
+    video = tmp_path / "lecture.mp4"
+    video.touch()
+    manifest = tmp_path / "frames.json"
+
+    def frame(t):
+        path = tmp_path / f"{t}.jpg"
+        path.touch()
+        return {"file": str(path), "t": t}
+
+    manifest.write_text(json.dumps({
+        "duration": 8, "frames": [frame(t) for t in (0, 3, 6)],
+        "suspects": [{**frame(t), "anchor_t": 0} for t in (2, 1)],
+    }))
+    board = "Derivation: fix a positive integer and consider the following case.\n"
+    values = {t: board + ("x=3" if t in (0, 3) else "x=-3") for t in (0, 1, 2, 3, 6)}
+    argv = ["mm_caption.py", "--video", str(video), "--out-dir", str(tmp_path),
+            "--mode", "dedup", "--api-base", "", "--prompt-ocr"]
+    monkeypatch.setattr(sys, "argv", argv if dedup else argv + ["--no-ocr-dedup"])
+    monkeypatch.setattr(mm, "ping", lambda *a: None)
+    monkeypatch.setattr(mm, "frames_from", lambda *a, **kw: manifest)
+    monkeypatch.setattr(mm, "caption_frame", lambda host, model, jpg, *a: values[int(jpg.stem)])
+    assert mm.main() == 0
+    rows = json.loads((tmp_path / "captions.json").read_text())
+    assert [(r["start"], r["end"], r["text"]) for r in rows] == [
+        (t, end, values[t]) for t, end in zip(expected, [*expected[1:], 8])]
